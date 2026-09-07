@@ -50,11 +50,8 @@ class AutonomousApp : Application() {
         super.onCreate()
         instance = this
         createNotificationChannels()
-        try {
-            AutonomousBackgroundService.startService(this)
-        } catch (e: Exception) {
-            // ignore
-        }
+        // Do not auto-launch foreground service synchronously in Application.onCreate() to prevent
+        // Android 12+ (API 31+) ForegroundServiceStartNotAllowedException crash during cold starts.
     }
 
     private fun createNotificationChannels() {
