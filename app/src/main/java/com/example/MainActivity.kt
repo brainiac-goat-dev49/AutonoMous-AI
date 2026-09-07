@@ -34,6 +34,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -91,17 +92,15 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Scaffold(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(DarkBackground)
-                        .windowInsetsPadding(WindowInsets.statusBars),
+                    modifier = Modifier.fillMaxSize(),
+                    containerColor = DarkBackground,
+                    contentWindowInsets = ScaffoldDefaults.contentWindowInsets,
                     bottomBar = {
                         NavigationBar(
                             containerColor = DarkSurface,
-                            tonalElevation = 8.dp,
-                            modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                            tonalElevation = 8.dp
                         ) {
-                            NavigationTab.values().forEachIndexed { index, tab ->
+                            NavigationTab.entries.forEachIndexed { index, tab ->
                                 val selected = currentTab == index
                                 NavigationBarItem(
                                     selected = selected,
@@ -140,7 +139,7 @@ class MainActivity : ComponentActivity() {
                             .background(DarkBackground)
                     ) {
                         Crossfade(targetState = currentTab, label = "tab_crossfade") { tabIndex ->
-                            when (NavigationTab.values()[tabIndex]) {
+                            when (NavigationTab.entries.getOrElse(tabIndex) { NavigationTab.DASHBOARD }) {
                                 NavigationTab.DASHBOARD -> DashboardScreen(viewModel = viewModel)
                                 NavigationTab.SCHEDULER -> SchedulerScreen(viewModel = viewModel)
                                 NavigationTab.LOGS -> LogsScreen(viewModel = viewModel)

@@ -50,19 +50,6 @@ class AutonomousApp : Application() {
         super.onCreate()
         instance = this
         createNotificationChannels()
-
-        if (preferencesManager.isBackgroundServiceEnabled) {
-            try {
-                val serviceIntent = Intent(this, AutonomousBackgroundService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(serviceIntent)
-                } else {
-                    startService(serviceIntent)
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
     }
 
     private fun createNotificationChannels() {
