@@ -47,6 +47,8 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircleFilled
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Screenshot
@@ -522,6 +524,8 @@ fun DashboardScreen(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             val instantActions = listOf(
+                Triple("Pause Music", Icons.Default.Pause, "Pause the current playing music"),
+                Triple("Resume Music", Icons.Default.PlayArrow, "Resume music playback"),
                 Triple("Scroll to Bottom", Icons.Default.VerticalAlignBottom, "Scroll to bottom of active screen"),
                 Triple("Google Search", Icons.Default.Search, "Search for GTA 6 trailer on Google"),
                 Triple("Search YouTube", Icons.Default.PlayCircleFilled, "Search YouTube for relax lofi chill beats"),

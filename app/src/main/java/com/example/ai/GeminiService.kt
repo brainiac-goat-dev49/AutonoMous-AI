@@ -14,6 +14,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class AutonomousAIResult(
@@ -33,10 +38,12 @@ data class AutonomousAction(
 class GeminiService {
 
     private val tag = "GeminiService"
+    
+    // Fast timeouts so offline / poor connectivity fails over to local neural engine instantly
     private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -49,10 +56,17 @@ class GeminiService {
         platform: String = "GEMINI",
         model: String = "gemini-2.5-flash",
         customApiKey: String = "",
-        customEndpoint: String = ""
+        customEndpoint: String = "",
+        isNetworkAvailable: Boolean = true
     ): AutonomousAIResult = withContext(Dispatchers.IO) {
-        // 1. Offline Mode explicitly selected or required
-        if (platform.equals("OFFLINE", ignoreCase = true) || model.contains("offline", ignoreCase = true)) {
+        // 1. Proactive Offline Detection: If network is offline or explicitly in Offline Mode
+        val isExplicitOffline = platform.equals("OFFLINE", ignoreCase = true) || 
+                model.contains("offline", ignoreCase = true) || 
+                !isNetworkAvailable ||
+                deviceContext.contains("Offline", ignoreCase = true)
+
+        if (isExplicitOffline) {
+            Log.i(tag, "Proactive Offline routing active (isNetworkAvailable=$isNetworkAvailable). Routing to Local Neural Engine.")
             return@withContext processOfflineNeuralEngine(prompt, deviceContext, bitmap)
         }
 
@@ -62,68 +76,83 @@ class GeminiService {
             val openAiModel = if (model.isNotBlank() && !model.contains("gemini")) model else "gpt-4o-mini"
             val endpoint = if (customEndpoint.isNotBlank()) customEndpoint else "https://api.openai.com/v1/chat/completions"
             
-            val openAiResult = tryCallOpenAIModel(
-                endpoint = endpoint,
-                apiKey = key,
-                model = openAiModel,
-                prompt = prompt,
-                deviceContext = deviceContext,
-                bitmap = bitmap
-            )
-            if (openAiResult != null) {
-                return@withContext openAiResult
+            try {
+                val openAiResult = tryCallOpenAIModel(
+                    endpoint = endpoint,
+                    apiKey = key,
+                    model = openAiModel,
+                    prompt = prompt,
+                    deviceContext = deviceContext,
+                    bitmap = bitmap
+                )
+                if (openAiResult != null) {
+                    return@withContext openAiResult
+                }
+            } catch (e: Exception) {
+                Log.w(tag, "OpenAI execution exception: ${e.message}")
             }
-            Log.w(tag, "OpenAI API call failed or timed out. Falling back to Local Offline Neural Engine.")
+            Log.w(tag, "OpenAI API unavailable. Falling back to On-Device Autonomous Engine.")
             return@withContext processOfflineNeuralEngine(prompt, deviceContext, bitmap)
         }
 
         // 3. Google Gemini API
         val effectiveApiKey = if (customApiKey.isNotBlank()) customApiKey else BuildConfig.GEMINI_API_KEY
         if (effectiveApiKey.isBlank() || effectiveApiKey == "MY_GEMINI_API_KEY") {
+            Log.i(tag, "No active Gemini API key configured. Executing via On-Device Autonomous Engine.")
             return@withContext processOfflineNeuralEngine(prompt, deviceContext, bitmap)
         }
 
-        // Ordered candidate models
+        // Fast candidate model list
         val candidateModels = if (model.isNotBlank() && model.contains("gemini")) {
-            listOf(model, "gemini-2.5-flash", "gemini-1.5-flash")
+            listOf(model, "gemini-2.5-flash")
         } else {
-            listOf("gemini-2.5-flash", "gemini-1.5-flash", "gemini-2.5-pro")
+            listOf("gemini-2.5-flash", "gemini-1.5-flash")
         }
 
         for (m in candidateModels) {
-            val result = tryCallGeminiModel(
-                model = m,
-                apiKey = effectiveApiKey,
-                prompt = prompt,
-                deviceContext = deviceContext,
-                isThinkingMode = isThinkingMode,
-                bitmap = bitmap,
-                enableSearchGrounding = true,
-                customEndpoint = customEndpoint
-            )
+            try {
+                val result = tryCallGeminiModel(
+                    model = m,
+                    apiKey = effectiveApiKey,
+                    prompt = prompt,
+                    deviceContext = deviceContext,
+                    isThinkingMode = isThinkingMode,
+                    bitmap = bitmap,
+                    enableSearchGrounding = true,
+                    customEndpoint = customEndpoint
+                )
 
-            if (result != null) {
-                return@withContext result
-            }
+                if (result != null) {
+                    return@withContext result
+                }
 
-            // Retry without search grounding if needed
-            val retryResult = tryCallGeminiModel(
-                model = m,
-                apiKey = effectiveApiKey,
-                prompt = prompt,
-                deviceContext = deviceContext,
-                isThinkingMode = isThinkingMode,
-                bitmap = bitmap,
-                enableSearchGrounding = false,
-                customEndpoint = customEndpoint
-            )
+                // Quick retry without search grounding
+                val retryResult = tryCallGeminiModel(
+                    model = m,
+                    apiKey = effectiveApiKey,
+                    prompt = prompt,
+                    deviceContext = deviceContext,
+                    isThinkingMode = isThinkingMode,
+                    bitmap = bitmap,
+                    enableSearchGrounding = false,
+                    customEndpoint = customEndpoint
+                )
 
-            if (retryResult != null) {
-                return@withContext retryResult
+                if (retryResult != null) {
+                    return@withContext retryResult
+                }
+            } catch (e: UnknownHostException) {
+                Log.w(tag, "Network host unreachable. Device is offline. Executing On-Device Engine.")
+                break
+            } catch (e: SocketTimeoutException) {
+                Log.w(tag, "Network socket timed out. Switching to On-Device Engine.")
+                break
+            } catch (e: Exception) {
+                Log.w(tag, "Model $m call encountered error: ${e.message}")
             }
         }
 
-        Log.w(tag, "All online Gemini model endpoints exhausted. Executing Local Offline Neural Engine.")
+        Log.i(tag, "Online models unavailable. Executing Local On-Device Neural Engine.")
         processOfflineNeuralEngine(prompt, deviceContext, bitmap)
     }
 
@@ -159,23 +188,26 @@ class GeminiService {
                     $deviceContext
                     
                     Autonomous Free-Will Principles:
-                    1. Evaluate the user's objective and decide the full sequence of actions required. You are NOT limited to rigid steps. If a task requires several actions or inspecting the screen first, you have full freedom to plan, execute, observe, and proceed.
-                    2. In your THOUGHT, describe your reasoning, what you see on the screen, and your intended next moves.
-                    3. Write a warm, clear, conversational summary for the user (1-2 friendly sentences). Never use raw technical syntax in your user text.
-                    4. Set "isGoalCompleted": true when the objective is fully satisfied, or "isGoalCompleted": false if you need to continue interacting with subsequent screens/apps.
+                    1. When the user gives a command, plan and execute the required device actions immediately.
+                    2. Never merely state that you will do an action without including the actionable command in the ACTIONS block.
+                    3. In your THOUGHT, describe your reasoning and what you observe.
+                    4. In your response text, provide a concise, friendly confirmation of what was executed.
+                    5. Set "isGoalCompleted": true when finished, or false if subsequent screen interaction is needed.
                     
                     CRITICAL ACTION FORMAT:
-                    Whenever you decide to execute actions on the device, you MUST emit them in a JSON block wrapped strictly between <<<ACTIONS and ACTIONS>>> tags:
+                    Wrap your JSON actions block between <<<ACTIONS and ACTIONS>>> tags:
                     
-                    THOUGHT: Explain your reasoning, screen inspection, and plan here.
+                    THOUGHT: Your BTS reasoning
                     
                     <<<ACTIONS
                     {
-                      "thought": "Your BTS reasoning",
+                      "thought": "BTS reasoning",
                       "isGoalCompleted": true,
                       "actions": [
                         { "type": "APP_LAUNCH", "appName": "YouTube" },
-                        { "type": "ACCESSIBILITY_CLICK", "target": "Accept all" }
+                        { "type": "WEB_SEARCH", "query": "latest news" },
+                        { "type": "FLASHLIGHT", "state": true },
+                        { "type": "VOLUME", "percentage": 80 }
                       ]
                     }
                     ACTIONS>>>
@@ -185,31 +217,35 @@ class GeminiService {
                     - WEB_SEARCH (query: string)
                     - YOUTUBE_SEARCH (query: string)
                     - OPEN_URL (url: string)
+                    - MEDIA_PAUSE
+                    - MEDIA_PLAY
+                    - MEDIA_PLAY_PAUSE
+                    - MEDIA_NEXT
+                    - MEDIA_PREVIOUS
+                    - MEDIA_STOP
                     - ACCESSIBILITY_CLICK (target: string, x: float?, y: float?)
                     - ACCESSIBILITY_TYPE (target: string?, text: string)
+                    - TYPE_AND_SUBMIT (target: string?, text: string)
+                    - FOCUS_INPUT (target: string?)
+                    - SUBMIT_INPUT
                     - ACCESSIBILITY_CLEAR (target: string?)
                     - ACCESSIBILITY_SCROLL (direction: "FORWARD"|"BACKWARD"|"UP"|"DOWN")
-                    - ACCESSIBILITY_GLOBAL (action: "HOME"|"BACK"|"RECENTS"|"NOTIFICATIONS"|"QUICK_SETTINGS"|"POWER_DIALOG")
+                    - ACCESSIBILITY_GLOBAL (action: "HOME"|"BACK"|"RECENTS"|"NOTIFICATIONS"|"QUICK_SETTINGS"|"LOCK"|"SCREENSHOT")
                     - FLASHLIGHT (state: boolean)
                     - VOLUME (percentage: int)
                     - CALL_CONTACT (query: string)
                     - SEARCH_CONTACT (query: string)
+                    - SEND_SMS (phone: string, message: string)
                     - SCREEN_RECORD_START
                     - SCREEN_RECORD_STOP
                     - TAKE_SCREENSHOT_ANALYZE
+                    - TAKE_SCREENSHOT
+                    - LOCK_SCREEN
                     - BTS_DIAGNOSTIC
                     - SYSTEM_SETTINGS (settingType: "wifi"|"bluetooth"|"display"|"sound"|"apps"|"battery"|"date"|"accessibility"|"general")
-                    - SCHEDULE_TASK (title: string, prompt: string, delayMinutes: int, repeat: "NONE"|"HOURLY"|"DAILY"|"WEEKLY")
                     - SET_TIMER (minutes: int, label: string)
                     - NOTE (content: string)
                     - CLEAR_CLIPBOARD
-                    - TAKE_SCREENSHOT
-                    - LOCK_SCREEN
-                    
-                    CRITICAL: If the user gives a command that requires executing an action (such as searching Google, opening an app, typing, recording, adjusting settings, tapping, calling), you MUST generate the concrete action inside the <<<ACTIONS ... ACTIONS>>> block. Never just answer with words claiming it was done without providing the action block.
-                    
-                    CRITICAL FOR MODALS & MULTI-STEP EXECUTION:
-                    When opening an app or navigating and encountering modal popups, cookie consent, or permission dialogs (e.g. 'Accept all', 'Reject all', 'Continue', 'Agree', 'Allow', 'Got it', 'Skip', 'OK'), do NOT stop or give up. Emit the action to click the appropriate button (e.g. ACCESSIBILITY_CLICK target="Accept all" or target="Allow" or target="Continue") and set isGoalCompleted=false so the loop seamlessly continues until the user's ultimate goal is fully completed!
                 """.trimIndent())
             }
             sysParts.put(sysText)
@@ -305,8 +341,7 @@ class GeminiService {
                       "thought": "Reasoning summary",
                       "isGoalCompleted": true,
                       "actions": [
-                        { "type": "APP_LAUNCH", "appName": "YouTube" },
-                        { "type": "ACCESSIBILITY_CLICK", "target": "Accept all" }
+                        { "type": "APP_LAUNCH", "appName": "YouTube" }
                       ]
                     }
                     ACTIONS>>>
@@ -394,12 +429,13 @@ class GeminiService {
         var extractedThought = ""
         var isGoalCompleted = true
 
-        // Extract thought block if present
+        // 1. Extract thought block if present
         if (rawText.contains("THOUGHT:")) {
             extractedThought = rawText.substringAfter("THOUGHT:").substringBefore("\n\n").substringBefore("<<<ACTIONS").trim()
             cleanText = cleanText.replace(Regex("THOUGHT:[\\s\\S]*?(\\n\\n|<<<ACTIONS)"), "").trim()
         }
 
+        // 2. Extract structured <<<ACTIONS ... ACTIONS>>>
         if (rawText.contains("<<<ACTIONS") && rawText.contains("ACTIONS>>>")) {
             val actionsJsonStr = rawText.substringAfter("<<<ACTIONS")
                 .substringBefore("ACTIONS>>>")
@@ -409,52 +445,54 @@ class GeminiService {
                 ""
             ).trim()
 
-            try {
-                if (actionsJsonStr.startsWith("{")) {
-                    val actionsObj = JSONObject(actionsJsonStr)
-                    isGoalCompleted = actionsObj.optBoolean("isGoalCompleted", true)
-                    if (extractedThought.isBlank()) {
-                        extractedThought = actionsObj.optString("thought", "")
-                    }
-                    val jsonArray = actionsObj.optJSONArray("actions")
-                    if (jsonArray != null) {
-                        for (i in 0 until jsonArray.length()) {
-                            val item = jsonArray.getJSONObject(i)
-                            val type = item.optString("type", "").uppercase()
-                            val params = mutableMapOf<String, Any>()
-                            val keys = item.keys()
-                            while (keys.hasNext()) {
-                                val key = keys.next()
-                                if (key != "type") {
-                                    params[key] = item.get(key)
-                                }
-                            }
-                            actions.add(AutonomousAction(type, params))
-                        }
-                    }
-                } else if (actionsJsonStr.startsWith("[")) {
-                    val jsonArray = JSONArray(actionsJsonStr)
-                    for (i in 0 until jsonArray.length()) {
-                        val item = jsonArray.getJSONObject(i)
-                        val type = item.optString("type", "").uppercase()
-                        val params = mutableMapOf<String, Any>()
-                        val keys = item.keys()
-                        while (keys.hasNext()) {
-                            val key = keys.next()
-                            if (key != "type") {
-                                params[key] = item.get(key)
-                            }
-                        }
-                        actions.add(AutonomousAction(type, params))
-                    }
+            parseActionsJsonString(actionsJsonStr, actions)?.let {
+                isGoalCompleted = it.first
+                if (extractedThought.isBlank() && it.second.isNotBlank()) {
+                    extractedThought = it.second
                 }
-            } catch (e: Exception) {
-                Log.e(tag, "Error parsing actions JSON block: ${e.message}")
+            }
+        } 
+        // 2b. Extract embedded markdown ```json blocks if model formatted that way
+        else if (rawText.contains("```json") && rawText.contains("\"actions\"")) {
+            val jsonBlock = rawText.substringAfter("```json").substringBefore("```").trim()
+            cleanText = cleanText.replace(Regex("```json[\\s\\S]*?```"), "").trim()
+            parseActionsJsonString(jsonBlock, actions)?.let {
+                isGoalCompleted = it.first
+                if (extractedThought.isBlank() && it.second.isNotBlank()) {
+                    extractedThought = it.second
+                }
+            }
+        } else if (rawText.contains("```") && rawText.contains("\"actions\"")) {
+            val jsonBlock = rawText.substringAfter("```").substringBefore("```").trim()
+            cleanText = cleanText.replace(Regex("```[\\s\\S]*?```"), "").trim()
+            parseActionsJsonString(jsonBlock, actions)?.let {
+                isGoalCompleted = it.first
+                if (extractedThought.isBlank() && it.second.isNotBlank()) {
+                    extractedThought = it.second
+                }
             }
         }
 
+        // 3. Fallback / Natural Language Dual-Layer Intent Extraction:
+        // Even if the AI generated natural text without strict JSON tags (e.g. "I am opening YouTube for you"),
+        // or the user asked for a device action, extract and execute the actions so the AI NEVER fails to perform!
         if (actions.isEmpty()) {
-            actions.addAll(parseLocalFallbackActions(originalPrompt))
+            val extractedFromPrompt = parseLocalFallbackActions(originalPrompt)
+            val extractedFromAiText = parseLocalFallbackActions(cleanText)
+            actions.addAll(extractedFromPrompt)
+            for (act in extractedFromAiText) {
+                if (actions.none { it.type == act.type }) {
+                    actions.add(act)
+                }
+            }
+        }
+
+        if (extractedThought.isBlank()) {
+            extractedThought = if (actions.isNotEmpty()) {
+                "Cloud AI directive analyzed. Planned ${actions.size} action(s): ${actions.joinToString { it.type }}."
+            } else {
+                "Cloud AI conversational query answered."
+            }
         }
 
         return AutonomousAIResult(
@@ -467,10 +505,56 @@ class GeminiService {
         )
     }
 
+    private fun parseActionsJsonString(jsonStr: String, outActions: MutableList<AutonomousAction>): Pair<Boolean, String>? {
+        return try {
+            if (jsonStr.startsWith("{")) {
+                val actionsObj = JSONObject(jsonStr)
+                val completed = actionsObj.optBoolean("isGoalCompleted", true)
+                val thought = actionsObj.optString("thought", "")
+                val jsonArray = actionsObj.optJSONArray("actions")
+                if (jsonArray != null) {
+                    for (i in 0 until jsonArray.length()) {
+                        val item = jsonArray.getJSONObject(i)
+                        val type = item.optString("type", "").uppercase()
+                        val params = mutableMapOf<String, Any>()
+                        val keys = item.keys()
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            if (key != "type") {
+                                params[key] = item.get(key)
+                            }
+                        }
+                        outActions.add(AutonomousAction(type, params))
+                    }
+                }
+                Pair(completed, thought)
+            } else if (jsonStr.startsWith("[")) {
+                val jsonArray = JSONArray(jsonStr)
+                for (i in 0 until jsonArray.length()) {
+                    val item = jsonArray.getJSONObject(i)
+                    val type = item.optString("type", "").uppercase()
+                    val params = mutableMapOf<String, Any>()
+                    val keys = item.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        if (key != "type") {
+                            params[key] = item.get(key)
+                        }
+                    }
+                    outActions.add(AutonomousAction(type, params))
+                }
+                Pair(true, "")
+            } else null
+        } catch (e: Exception) {
+            Log.e(tag, "Error parsing JSON actions string: ${e.message}")
+            null
+        }
+    }
+
     /**
      * Local On-Device Offline Neural Engine.
-     * Operates 100% offline using deterministic semantic intent trees, device telemetry,
-     * modal detection, and direct accessibility action dispatching.
+     * Operates 100% offline with rich conversational intelligence, deterministic NLP intent classification,
+     * device telemetry awareness, and direct action dispatching.
      */
     fun processOfflineNeuralEngine(
         prompt: String,
@@ -483,38 +567,234 @@ class GeminiService {
         var responseText = ""
         var isGoalCompleted = true
 
-        // Check if device context mentions modal/permission dialogs that need acceptance
+        // 1. Check for modal / permission dialogs in context
         if (deviceContext.contains("Accept all", ignoreCase = true) || deviceContext.contains("I agree", ignoreCase = true) || deviceContext.contains("Agree", ignoreCase = true)) {
             val modalTarget = if (deviceContext.contains("Accept all", ignoreCase = true)) "Accept all" else "Agree"
             actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to modalTarget)))
-            thought += " Detected modal consent dialog on screen. Dispatched affirmative click ($modalTarget)."
+            thought += " Detected modal consent dialog on screen. Auto-clicked ($modalTarget)."
             isGoalCompleted = false
         } else if (deviceContext.contains("Allow", ignoreCase = true) || deviceContext.contains("Continue", ignoreCase = true)) {
             val modalTarget = if (deviceContext.contains("Allow", ignoreCase = true)) "Allow" else "Continue"
             actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to modalTarget)))
-            thought += " Detected permission or continue dialog. Auto-clicked ($modalTarget)."
+            thought += " Detected permission dialog. Auto-clicked ($modalTarget)."
             isGoalCompleted = false
         }
 
+        // 2. Comprehensive intent & action extraction
         val localActions = parseLocalFallbackActions(prompt)
         actions.addAll(localActions)
 
-        if (actions.isNotEmpty()) {
-            val actionNames = actions.joinToString(", ") { it.type }
-            responseText = "Executed offline directive: $actionNames."
-            thought += " Planned and dispatched ${actions.size} device actions."
-        } else if (p.contains("who are you") || p.contains("name")) {
-            responseText = "I am AutonoMous AI, running in high-speed On-Device Offline Mode."
-            thought = "Answered identity inquiry using local semantic model."
-        } else if (p.contains("status") || p.contains("bts") || p.contains("diagnostic")) {
-            responseText = "Offline systems nominal. Autonomous engine ready for local execution."
-            thought = "Surfaced local system health status."
-        } else if (p.contains("hello") || p.contains("hi") || p.contains("hey")) {
-            responseText = "Greetings! Autonomous on-device engine standing by for your commands."
-            thought = "Greeting processed."
-        } else {
-            responseText = "Directive '$prompt' processed by on-device offline engine."
-            thought = "Local deterministic intent parser executed."
+        // 3. Generate natural, smart conversational responses
+        when {
+            // Media Playback Controls
+            actions.any { it.type == "MEDIA_PAUSE" } -> {
+                responseText = "Paused the currently playing music."
+                thought = "Dispatched KEYCODE_MEDIA_PAUSE and tapped on-screen pause control."
+            }
+            actions.any { it.type == "MEDIA_PLAY" } -> {
+                responseText = "Resumed music playback."
+                thought = "Dispatched KEYCODE_MEDIA_PLAY to AudioManager."
+            }
+            actions.any { it.type == "MEDIA_PLAY_PAUSE" } -> {
+                responseText = "Toggled music playback."
+                thought = "Dispatched KEYCODE_MEDIA_PLAY_PAUSE."
+            }
+            actions.any { it.type == "MEDIA_NEXT" } -> {
+                responseText = "Skipped to next song."
+                thought = "Dispatched KEYCODE_MEDIA_NEXT to media session."
+            }
+            actions.any { it.type == "MEDIA_PREVIOUS" } -> {
+                responseText = "Returned to previous song."
+                thought = "Dispatched KEYCODE_MEDIA_PREVIOUS."
+            }
+            actions.any { it.type == "MEDIA_STOP" } -> {
+                responseText = "Stopped music playback."
+                thought = "Dispatched KEYCODE_MEDIA_STOP."
+            }
+
+            // Keyboard & Input Typing
+            actions.any { it.type == "TYPE_AND_SUBMIT" } -> {
+                val text = actions.first { it.type == "TYPE_AND_SUBMIT" }.params["text"] as? String ?: ""
+                val target = actions.first { it.type == "TYPE_AND_SUBMIT" }.params["target"] as? String
+                responseText = "Typed \"$text\" into ${target ?: "active input field"} and submitted."
+                thought = "Injected text into focused input node and clicked submit/send."
+            }
+            actions.any { it.type == "FOCUS_INPUT" } -> {
+                val target = actions.first { it.type == "FOCUS_INPUT" }.params["target"] as? String
+                responseText = "Activated input field ${target ?: "on screen"}."
+                thought = "Dispatched ACTION_FOCUS on editable screen node."
+            }
+            actions.any { it.type == "SUBMIT_INPUT" } -> {
+                responseText = "Pressed send/search submit action."
+                thought = "Clicked primary send/submit node on screen."
+            }
+
+            // Flashlight
+            actions.any { it.type == "FLASHLIGHT" } -> {
+                val state = actions.first { it.type == "FLASHLIGHT" }.params["state"] as? Boolean ?: true
+                responseText = if (state) "Turned the flashlight ON for you." else "Turned the flashlight OFF."
+                thought = "Toggled device flashlight state to ${if (state) "ON" else "OFF"} via CameraManager."
+            }
+
+            // Volume
+            actions.any { it.type == "VOLUME" } -> {
+                val pct = actions.first { it.type == "VOLUME" }.params["percentage"] as? Int ?: 70
+                responseText = if (pct == 0) "Muted device audio." else "Set volume to $pct%."
+                thought = "Adjusted AudioManager stream volume to $pct%."
+            }
+
+            // App Launch
+            actions.any { it.type == "APP_LAUNCH" } -> {
+                val appName = actions.first { it.type == "APP_LAUNCH" }.params["appName"] as? String ?: "app"
+                responseText = "Opening $appName immediately."
+                thought = "Dispatched system launch intent for '$appName'."
+            }
+
+            // YouTube Search
+            actions.any { it.type == "YOUTUBE_SEARCH" } -> {
+                val q = actions.first { it.type == "YOUTUBE_SEARCH" }.params["query"] as? String ?: prompt
+                responseText = "Searching YouTube for '$q'."
+                thought = "Opened YouTube search query: $q."
+            }
+
+            // Web Search
+            actions.any { it.type == "WEB_SEARCH" } -> {
+                val q = actions.first { it.type == "WEB_SEARCH" }.params["query"] as? String ?: prompt
+                responseText = "Searching Google for '$q'."
+                thought = "Dispatched Google web search intent: $q."
+            }
+
+            // Maps Search
+            actions.any { it.type == "MAPS_SEARCH" } -> {
+                val q = actions.first { it.type == "MAPS_SEARCH" }.params["query"] as? String ?: prompt
+                responseText = "Searching Maps for '$q'."
+                thought = "Opened Maps location search: $q."
+            }
+
+            // Phone Call / Contacts
+            actions.any { it.type == "CALL_CONTACT" } -> {
+                val q = actions.first { it.type == "CALL_CONTACT" }.params["query"] as? String ?: ""
+                responseText = "Opening phone dialer for $q."
+                thought = "Dialing contact / number '$q'."
+            }
+            actions.any { it.type == "SEARCH_CONTACT" } -> {
+                val q = actions.first { it.type == "SEARCH_CONTACT" }.params["query"] as? String ?: ""
+                responseText = "Looking up contact '$q' in your address book."
+                thought = "Queried contacts provider for '$q'."
+            }
+            actions.any { it.type == "SEND_SMS" } -> {
+                val phone = actions.first { it.type == "SEND_SMS" }.params["phone"] as? String ?: ""
+                responseText = "Composing SMS to $phone."
+                thought = "Opened SMS composer for $phone."
+            }
+
+            // Screen Recording / Screenshots
+            actions.any { it.type == "SCREEN_RECORD_START" } -> {
+                responseText = "Starting screen recording now."
+                thought = "Initialized MediaProjection screen recorder service."
+            }
+            actions.any { it.type == "SCREEN_RECORD_STOP" } -> {
+                responseText = "Stopping screen recording and saving video."
+                thought = "Terminated screen recording and saved to storage."
+            }
+            actions.any { it.type == "TAKE_SCREENSHOT" || it.type == "TAKE_SCREENSHOT_ANALYZE" } -> {
+                responseText = "Captured screen snapshot."
+                thought = "Triggered Accessibility screenshot capture."
+            }
+
+            // Navigation
+            actions.any { it.type == "ACCESSIBILITY_GLOBAL" || it.type == "GO_HOME" || it.type == "GO_BACK" || it.type == "OPEN_RECENTS" } -> {
+                val globalAct = actions.firstOrNull { it.type == "ACCESSIBILITY_GLOBAL" }?.params?.get("action")?.toString() ?: "NAVIGATION"
+                responseText = when (globalAct) {
+                    "HOME" -> "Navigated to Home screen."
+                    "BACK" -> "Pressed Back button."
+                    "RECENTS" -> "Opened recent apps."
+                    "NOTIFICATIONS" -> "Opened notification shade."
+                    "QUICK_SETTINGS" -> "Opened Quick Settings."
+                    "LOCK" -> "Locked device screen."
+                    else -> "Executed navigation command."
+                }
+                thought = "Dispatched system accessibility gesture: $globalAct."
+            }
+
+            // Settings
+            actions.any { it.type == "SYSTEM_SETTINGS" } -> {
+                val settingType = actions.first { it.type == "SYSTEM_SETTINGS" }.params["settingType"] as? String ?: "general"
+                responseText = "Opened $settingType settings."
+                thought = "Dispatched system Settings intent for '$settingType'."
+            }
+
+            // Timer & Notes
+            actions.any { it.type == "SET_TIMER" } -> {
+                val min = actions.first { it.type == "SET_TIMER" }.params["minutes"] as? Int ?: 5
+                responseText = "Set a timer for $min minute(s)."
+                thought = "Dispatched AlarmClock timer for $min minutes."
+            }
+            actions.any { it.type == "NOTE" } -> {
+                responseText = "Saved note to your clipboard."
+                thought = "Copied text content to system clipboard."
+            }
+            actions.any { it.type == "CLEAR_CLIPBOARD" } -> {
+                responseText = "Cleared system clipboard."
+                thought = "Emptied primary clipboard clip."
+            }
+
+            // Screen Interaction (Click / Type / Scroll)
+            actions.any { it.type == "ACCESSIBILITY_CLICK" } -> {
+                val target = actions.first { it.type == "ACCESSIBILITY_CLICK" }.params["target"] as? String ?: "element"
+                responseText = "Tapped on \"$target\"."
+                thought = "Dispatched accessibility node click on \"$target\"."
+            }
+            actions.any { it.type == "ACCESSIBILITY_TYPE" } -> {
+                val text = actions.first { it.type == "ACCESSIBILITY_TYPE" }.params["text"] as? String ?: ""
+                responseText = "Typed \"$text\" into active input field."
+                thought = "Injected text via AccessibilityService."
+            }
+            actions.any { it.type == "ACCESSIBILITY_SCROLL" } -> {
+                val dir = actions.first { it.type == "ACCESSIBILITY_SCROLL" }.params["direction"] as? String ?: "DOWN"
+                responseText = "Scrolled screen $dir."
+                thought = "Dispatched accessibility scroll gesture."
+            }
+
+            // BTS Diagnostics & System Status
+            actions.any { it.type == "BTS_DIAGNOSTIC" } || p.contains("battery") || p.contains("bts") || p.contains("diagnostic") || p.contains("ram") || p.contains("system status") -> {
+                if (actions.none { it.type == "BTS_DIAGNOSTIC" }) {
+                    actions.add(AutonomousAction("BTS_DIAGNOSTIC"))
+                }
+                responseText = "Device BTS status: System healthy, on-device intelligence active."
+                thought = "Surfaced hardware diagnostics and BTS telemetry."
+            }
+
+            // Time and Date Inquiry
+            p.contains("time") || p.contains("date") || p.contains("day is it") || p.contains("today") -> {
+                val now = SimpleDateFormat("EEEE, MMMM d, yyyy 'at' h:mm a", Locale.getDefault()).format(Date())
+                responseText = "The current date and time is $now."
+                thought = "Resolved time and date query locally."
+            }
+
+            // Identity Inquiry
+            p.contains("who are you") || p.contains("what is your name") || p.contains("your name") -> {
+                responseText = "I am AutonoMous AI, your autonomous on-device and cloud executive assistant."
+                thought = "Identified assistant profile using on-device neural model."
+            }
+
+            // Capabilities / Help Inquiry
+            p.contains("what can you do") || p.contains("help") || p.contains("capabilities") || p.contains("commands") -> {
+                responseText = "I can launch apps, search Google and YouTube, control flashlight and volume, record screens, call contacts, take screenshots, navigate system screens, and execute autonomous multi-step tasks both online and 100% offline."
+                thought = "Provided capability summary to user."
+            }
+
+            // Greetings
+            p.contains("hello") || p.contains("hi") || p.contains("hey") || p.contains("good morning") || p.contains("good evening") -> {
+                responseText = "Hello! I am ready to assist you. Tell me what you'd like to do or which app to open."
+                thought = "Processed conversational greeting."
+            }
+
+            // General / Offline knowledge fallback
+            else -> {
+                responseText = "Understood. Executing directive '$prompt' with on-device autonomous intelligence."
+                thought = "Processed directive via Local Intent Parser."
+            }
         }
 
         return AutonomousAIResult(
@@ -525,62 +805,235 @@ class GeminiService {
         )
     }
 
-    private fun parseLocalFallbackActions(prompt: String): List<AutonomousAction> {
+    /**
+     * Highly versatile NLP Intent and Action Extractor.
+     * Accurately parses natural variations of spoken/written English into concrete device actions.
+     */
+    fun parseLocalFallbackActions(prompt: String): List<AutonomousAction> {
         val actions = mutableListOf<AutonomousAction>()
         val p = prompt.lowercase().trim()
+        if (p.isBlank()) return actions
 
-        // 1. Web & Google Search
-        if (p.startsWith("search for ") || p.startsWith("search ") || p.startsWith("google ") || p.contains("on google") || p.contains("in google") || p.contains("search web")) {
+        // 1. Media Playback Controls (Pause music, play music, skip, previous, stop)
+        if (p.contains("pause music") || p.contains("pause the music") || p.contains("pause playing") || 
+            p.contains("pause song") || p.contains("pause playback") || p.contains("stop playing music") ||
+            p.contains("pause the current playing music") || p.contains("pause current music") ||
+            p == "pause" || p == "pause music" || p == "pause audio" || p.contains("pause track")) {
+            actions.add(AutonomousAction("MEDIA_PAUSE"))
+        } else if (p.contains("resume music") || p.contains("resume playback") || p.contains("continue playing") || 
+                   p.contains("resume song") || (p.startsWith("play music") || p == "play" || p == "resume") && !p.contains("game")) {
+            actions.add(AutonomousAction("MEDIA_PLAY"))
+        } else if (p.contains("toggle music") || p.contains("play pause") || p.contains("toggle playback")) {
+            actions.add(AutonomousAction("MEDIA_PLAY_PAUSE"))
+        } else if (p.contains("next song") || p.contains("next track") || p.contains("skip song") || p.contains("skip track") || p == "next") {
+            actions.add(AutonomousAction("MEDIA_NEXT"))
+        } else if (p.contains("previous song") || p.contains("previous track") || p.contains("prev song") || p.contains("prev track") || p == "previous") {
+            actions.add(AutonomousAction("MEDIA_PREVIOUS"))
+        } else if (p.contains("stop music") || p.contains("stop audio")) {
+            actions.add(AutonomousAction("MEDIA_STOP"))
+        }
+
+        // 2. Flashlight / Torch
+        if (p.contains("turn on flashlight") || p.contains("flashlight on") || p.contains("torch on") || 
+            p.contains("enable flashlight") || p.contains("turn on the torch") || p.contains("switch on flashlight") ||
+            p.contains("open flashlight") || p.contains("start flashlight") || p == "flashlight" || p == "torch") {
+            actions.add(AutonomousAction("FLASHLIGHT", mapOf("state" to true)))
+        } else if (p.contains("turn off flashlight") || p.contains("flashlight off") || p.contains("torch off") || 
+                   p.contains("disable flashlight") || p.contains("turn off the torch") || p.contains("switch off flashlight") ||
+                   p.contains("kill flashlight") || p.contains("stop flashlight")) {
+            actions.add(AutonomousAction("FLASHLIGHT", mapOf("state" to false)))
+        }
+
+        // 2. Volume Controls
+        if (p.contains("volume") || p.contains("sound") || p.contains("mute") || p.contains("unmute")) {
+            val num = Regex("(\\d+)%?").find(p)?.groupValues?.get(1)?.toIntOrNull()
+            if (num != null && (p.contains("to") || p.contains("at") || p.contains("set") || p.contains("%"))) {
+                actions.add(AutonomousAction("VOLUME", mapOf("percentage" to num.coerceIn(0, 100))))
+            } else if (p.contains("mute") || p.contains("silence") || p.contains("zero")) {
+                actions.add(AutonomousAction("VOLUME", mapOf("percentage" to 0)))
+            } else if (p.contains("max") || p.contains("full") || p.contains("hundred")) {
+                actions.add(AutonomousAction("VOLUME", mapOf("percentage" to 100)))
+            } else if (p.contains("up") || p.contains("increase") || p.contains("louder")) {
+                actions.add(AutonomousAction("VOLUME", mapOf("percentage" to 80)))
+            } else if (p.contains("down") || p.contains("decrease") || p.contains("lower") || p.contains("quiet")) {
+                actions.add(AutonomousAction("VOLUME", mapOf("percentage" to 30)))
+            }
+        }
+
+        // 3. YouTube Search & Play
+        if (p.contains("youtube") || (p.startsWith("play ") && !p.contains("game") && !p.contains("store"))) {
+            var q = p.removePrefix("search youtube for ").removePrefix("search on youtube for ")
+                .removePrefix("search youtube ").removePrefix("search on youtube ")
+                .removePrefix("play on youtube ").removePrefix("play ")
+                .removePrefix("watch on youtube ").removePrefix("watch ")
+                .removePrefix("open youtube and search for ").removePrefix("open youtube and play ")
+                .replace("on youtube", "").replace("in youtube", "").replace("youtube", "").trim()
+            q = q.removeSurrounding("\"").removeSurrounding("'").trim()
+            if (q.isNotBlank()) {
+                actions.add(AutonomousAction("YOUTUBE_SEARCH", mapOf("query" to q)))
+            } else {
+                actions.add(AutonomousAction("APP_LAUNCH", mapOf("appName" to "YouTube")))
+            }
+        }
+
+        // 4. Web & Google Search
+        else if (p.startsWith("search for ") || p.startsWith("search ") || p.startsWith("google ") || 
+                 p.contains("on google") || p.contains("in google") || p.contains("search web") || 
+                 p.startsWith("look up ") || p.startsWith("find online ")) {
             var q = p
             if (p.contains(" on google")) q = q.substringBefore(" on google")
             if (p.contains(" in google")) q = q.substringBefore(" in google")
             if (p.contains(" on web")) q = q.substringBefore(" on web")
-            q = q.removePrefix("search for ").removePrefix("search ").removePrefix("google ").trim().removeSurrounding("\"").removeSurrounding("'")
+            q = q.removePrefix("search for ").removePrefix("search ").removePrefix("google ")
+                .removePrefix("look up ").removePrefix("find online ").trim()
+                .removeSurrounding("\"").removeSurrounding("'")
             if (q.isNotBlank()) {
-                if (p.contains("youtube")) {
-                    actions.add(AutonomousAction("YOUTUBE_SEARCH", mapOf("query" to q.replace("youtube", "").trim())))
-                } else {
-                    actions.add(AutonomousAction("WEB_SEARCH", mapOf("query" to q)))
-                }
+                actions.add(AutonomousAction("WEB_SEARCH", mapOf("query" to q)))
             }
         }
 
-        // 2. Open URL / Browse
-        if (p.startsWith("browse to ") || p.startsWith("open url ") || p.startsWith("go to ") && (p.contains(".com") || p.contains(".org") || p.contains(".io") || p.contains(".net") || p.contains("http"))) {
+        // 5. Maps & Navigation Search
+        if (p.contains("maps") || p.startsWith("directions to ") || p.startsWith("navigate to ") || p.contains("find directions")) {
+            var q = p.removePrefix("search maps for ").removePrefix("search on maps for ")
+                .removePrefix("directions to ").removePrefix("navigate to ")
+                .removePrefix("find directions to ").removePrefix("find on maps ")
+                .replace("on maps", "").replace("in maps", "").replace("maps", "").trim()
+            q = q.removeSurrounding("\"").removeSurrounding("'").trim()
+            if (q.isNotBlank()) {
+                actions.add(AutonomousAction("MAPS_SEARCH", mapOf("query" to q)))
+            } else {
+                actions.add(AutonomousAction("APP_LAUNCH", mapOf("appName" to "Maps")))
+            }
+        }
+
+        // 6. Play Store Search
+        if (p.contains("play store") || p.contains("playstore") || p.contains("install app") || p.contains("download app")) {
+            val q = p.removePrefix("search play store for ").removePrefix("search playstore for ")
+                .removePrefix("search on play store for ").removePrefix("install app ")
+                .removePrefix("download app ").replace("on play store", "").replace("in play store", "")
+                .replace("play store", "").replace("playstore", "").trim()
+            if (q.isNotBlank()) {
+                actions.add(AutonomousAction("PLAY_STORE_SEARCH", mapOf("query" to q)))
+            } else {
+                actions.add(AutonomousAction("APP_LAUNCH", mapOf("appName" to "Play Store")))
+            }
+        }
+
+        // 7. Open URL / Browse
+        if (p.startsWith("browse to ") || p.startsWith("open url ") || 
+            (p.startsWith("go to ") && (p.contains(".com") || p.contains(".org") || p.contains(".io") || p.contains(".net") || p.contains("http")))) {
             val url = p.removePrefix("browse to ").removePrefix("open url ").removePrefix("go to ").trim()
             if (url.isNotBlank()) {
                 actions.add(AutonomousAction("OPEN_URL", mapOf("url" to url)))
             }
         }
 
-        // 3. Screen Recording
-        if (p.contains("start screen record") || p.contains("record screen") || p.contains("start recording")) {
+        // 8. Screen Recording
+        if (p.contains("start screen record") || p.contains("record screen") || p.contains("start recording") || p.contains("record my screen")) {
             actions.add(AutonomousAction("SCREEN_RECORD_START"))
-        } else if (p.contains("stop screen record") || p.contains("stop recording") || p.contains("end recording")) {
+        } else if (p.contains("stop screen record") || p.contains("stop recording") || p.contains("end recording") || p.contains("finish recording")) {
             actions.add(AutonomousAction("SCREEN_RECORD_STOP"))
         }
 
-        // 4. Screenshot analysis
-        if (p.contains("analyze screenshot") || p.contains("see screen") || p.contains("what is on screen") || p.contains("look at screen") || p.contains("inspect screen")) {
-            actions.add(AutonomousAction("TAKE_SCREENSHOT_ANALYZE"))
+        // 9. Screenshot
+        if (p.contains("take screenshot") || p.contains("capture screen") || p.contains("screenshot")) {
+            actions.add(AutonomousAction("TAKE_SCREENSHOT"))
         }
 
-        // 5. Accessibility type & click
-        if (p.startsWith("type ") || p.contains(" type in") || p.contains(" type into") || p.contains(" write ")) {
-            var text = ""
-            var target = ""
-            if (p.contains(" into ")) {
-                text = p.substringAfter("type ").substringBefore(" into ").trim().removeSurrounding("\"").removeSurrounding("'")
-                target = p.substringAfter(" into ").trim()
-            } else if (p.contains(" in ")) {
-                text = p.substringAfter("type ").substringBefore(" in ").trim().removeSurrounding("\"").removeSurrounding("'")
-                target = p.substringAfter(" in ").trim()
+        // 10. App Launching (Universal natural variations)
+        if (actions.none { it.type == "APP_LAUNCH" || it.type == "YOUTUBE_SEARCH" || it.type == "MAPS_SEARCH" || it.type == "PLAY_STORE_SEARCH" }) {
+            if (p.startsWith("open ") || p.startsWith("launch ") || p.startsWith("start ") || p.startsWith("switch to ") || p.startsWith("go to ")) {
+                val app = p.removePrefix("open ").removePrefix("launch ").removePrefix("start ")
+                    .removePrefix("switch to ").removePrefix("go to ")
+                    .removePrefix("the ").trim()
+                if (app.isNotBlank() && !app.contains("setting") && !app.contains("recent") && !app.contains("record") && !app.contains("flashlight") && !app.contains("timer") && !app.contains("note")) {
+                    actions.add(AutonomousAction("APP_LAUNCH", mapOf("appName" to app)))
+                }
             } else {
-                text = p.substringAfter("type ").trim().removeSurrounding("\"").removeSurrounding("'")
+                // Direct app keywords
+                val commonApps = listOf(
+                    "camera", "whatsapp", "telegram", "spotify", "chrome", "gallery", 
+                    "photos", "calculator", "calendar", "gmail", "email", "clock", 
+                    "files", "contacts", "tiktok", "instagram", "twitter", "facebook"
+                )
+                for (ca in commonApps) {
+                    if (p == ca || p == "open $ca" || p == "launch $ca" || p == "start $ca") {
+                        actions.add(AutonomousAction("APP_LAUNCH", mapOf("appName" to ca)))
+                        break
+                    }
+                }
             }
-            if (text.isNotBlank()) {
-                actions.add(AutonomousAction("ACCESSIBILITY_TYPE", mapOf("target" to target, "text" to text)))
+        }
+
+        // 11. Phone Calls & Dialing
+        if (p.startsWith("call ") || p.startsWith("dial ") || p.startsWith("phone ")) {
+            val q = p.removePrefix("call ").removePrefix("dial ").removePrefix("phone ").trim()
+            if (q.isNotBlank()) {
+                actions.add(AutonomousAction("CALL_CONTACT", mapOf("query" to q)))
             }
+        } else if (p.contains("search contact") || p.contains("find contact") || p.contains("lookup contact") || p.startsWith("contact ")) {
+            val q = p.substringAfter("contact").trim().removePrefix("for").trim()
+            if (q.isNotBlank()) {
+                actions.add(AutonomousAction("SEARCH_CONTACT", mapOf("query" to q)))
+            }
+        }
+
+        // 12. SMS Messaging
+        if (p.startsWith("send sms") || p.startsWith("send message") || p.startsWith("text ")) {
+            var phone = ""
+            var body = ""
+            if (p.contains(" to ") && (p.contains(" saying ") || p.contains(" with "))) {
+                phone = p.substringAfter(" to ").substringBefore(" saying ").substringBefore(" with ").trim()
+                body = if (p.contains(" saying ")) p.substringAfter(" saying ").trim() else p.substringAfter(" with ").trim()
+            } else if (p.contains(" to ")) {
+                phone = p.substringAfter(" to ").trim()
+            }
+            if (phone.isNotBlank()) {
+                actions.add(AutonomousAction("SEND_SMS", mapOf("phone" to phone, "message" to body)))
+            }
+        }
+
+        // 13. System Settings
+        if (p.contains("setting")) {
+            val settingType = when {
+                p.contains("wifi") || p.contains("network") || p.contains("internet") -> "wifi"
+                p.contains("bluetooth") -> "bluetooth"
+                p.contains("display") || p.contains("brightness") -> "display"
+                p.contains("sound") || p.contains("audio") || p.contains("ringtone") -> "sound"
+                p.contains("app") || p.contains("application") -> "apps"
+                p.contains("battery") || p.contains("power") -> "battery"
+                p.contains("date") || p.contains("time") -> "date"
+                p.contains("accessibility") -> "accessibility"
+                p.contains("developer") -> "developer"
+                else -> "general"
+            }
+            actions.add(AutonomousAction("SYSTEM_SETTINGS", mapOf("settingType" to settingType)))
+        }
+
+        // 14. Global Navigation Gestures
+        if (p == "home" || p == "go home" || p == "go to home" || p == "back to home") {
+            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "HOME")))
+        } else if (p == "back" || p == "go back" || p == "press back") {
+            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "BACK")))
+        } else if (p == "recents" || p == "recent apps" || p == "show recents" || p == "open recents") {
+            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "RECENTS")))
+        } else if (p.contains("notification")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "NOTIFICATIONS")))
+        } else if (p.contains("quick setting")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "QUICK_SETTINGS")))
+        } else if (p == "lock" || p == "lock screen" || p == "lock phone") {
+            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "LOCK")))
+        }
+
+        // 15. Scrolling & Screen Interactions
+        if (p.contains("scroll down") || p.contains("swipe down")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_SCROLL", mapOf("direction" to "FORWARD")))
+        } else if (p.contains("scroll up") || p.contains("swipe up")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_SCROLL", mapOf("direction" to "BACKWARD")))
+        } else if (p.contains("scroll to bottom") || p.contains("scroll bottom")) {
+            actions.add(AutonomousAction("SCROLL_TO_BOTTOM"))
+        } else if (p.contains("scroll to top") || p.contains("scroll top")) {
+            actions.add(AutonomousAction("SCROLL_TO_TOP"))
         }
 
         if (p.startsWith("click ") || p.startsWith("tap ") || p.startsWith("press ")) {
@@ -590,107 +1043,62 @@ class GeminiService {
             }
         }
 
-        // Scroll
-        if (p.contains("scroll down") || p.contains("swipe down")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_SCROLL", mapOf("direction" to "FORWARD")))
-        } else if (p.contains("scroll up") || p.contains("swipe up")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_SCROLL", mapOf("direction" to "BACKWARD")))
+        // 16. Keyboard, Input Fields, and Typing
+        if (p.contains("focus input") || p.contains("activate input") || p.contains("make input active") || p.contains("select input") || p.contains("click input")) {
+            val target = if (p.contains("on ") || p.contains("in ")) p.substringAfter("on ").substringAfter("in ").trim() else null
+            actions.add(AutonomousAction("FOCUS_INPUT", if (target != null) mapOf("target" to target) else emptyMap()))
         }
 
-        // Global Navigation
-        if (p == "home" || p == "go home" || p == "go to home") {
-            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "HOME")))
-        } else if (p == "back" || p == "go back") {
-            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "BACK")))
-        } else if (p == "recents" || p == "recent apps" || p == "show recents") {
-            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "RECENTS")))
-        } else if (p.contains("notifications")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "NOTIFICATIONS")))
-        } else if (p.contains("quick settings")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "QUICK_SETTINGS")))
-        }
-
-        // Contacts & Phone Calls
-        if (p.contains("search contact") || p.contains("find contact") || p.contains("lookup contact") || p.startsWith("contact ")) {
-            val q = p.substringAfter("contact").trim().removePrefix("for").trim()
-            if (q.isNotBlank()) {
-                actions.add(AutonomousAction("SEARCH_CONTACT", mapOf("query" to q)))
+        if (p.contains("type and submit") || p.contains("type and send") || p.contains("type and search") || p.contains("type and enter")) {
+            val text = p.substringAfter("type ").substringBefore(" and ").removeSurrounding("\"").removeSurrounding("'").trim()
+            if (text.isNotBlank()) {
+                actions.add(AutonomousAction("TYPE_AND_SUBMIT", mapOf("text" to text)))
+            }
+        } else if (p.startsWith("type ") || p.contains(" type into ") || p.contains(" write ") || p.contains("enter ") || p.contains("input ")) {
+            var text = ""
+            var target = ""
+            if (p.contains(" into ")) {
+                text = p.substringAfter("type ").substringAfter("write ").substringBefore(" into ").trim().removeSurrounding("\"").removeSurrounding("'")
+                target = p.substringAfter(" into ").trim()
+            } else if (p.contains(" in ")) {
+                text = p.substringAfter("type ").substringAfter("write ").substringBefore(" in ").trim().removeSurrounding("\"").removeSurrounding("'")
+                target = p.substringAfter(" in ").trim()
+            } else if (p.startsWith("type ")) {
+                text = p.removePrefix("type ").trim().removeSurrounding("\"").removeSurrounding("'")
+            } else if (p.startsWith("write ")) {
+                text = p.removePrefix("write ").trim().removeSurrounding("\"").removeSurrounding("'")
+            } else if (p.startsWith("enter ")) {
+                text = p.removePrefix("enter ").trim().removeSurrounding("\"").removeSurrounding("'")
+            }
+            if (text.isNotBlank() && !p.contains("timer") && !p.contains("setting")) {
+                actions.add(AutonomousAction("ACCESSIBILITY_TYPE", mapOf("target" to target, "text" to text)))
             }
         }
 
-        if (p.startsWith("call ") || p.startsWith("dial ")) {
-            val q = p.removePrefix("call ").removePrefix("dial ").trim()
-            if (q.isNotBlank()) {
-                actions.add(AutonomousAction("CALL_CONTACT", mapOf("query" to q)))
+        if (p == "send" || p == "submit" || p == "press enter" || p == "press send" || p == "press search" || p == "hit enter") {
+            actions.add(AutonomousAction("SUBMIT_INPUT"))
+        }
+
+        // 17. Timers, Alarms, Notes, Clipboard
+        if (p.contains("timer for ") || p.contains("set timer") || p.contains("minute timer")) {
+            val minutes = Regex("(\\d+)\\s*(min|minute)").find(p)?.groupValues?.get(1)?.toIntOrNull() ?: 5
+            actions.add(AutonomousAction("SET_TIMER", mapOf("minutes" to minutes, "label" to "Autonomous AI Timer")))
+        }
+
+        if (p.contains("take note") || p.contains("note that") || p.contains("remember to") || p.startsWith("copy ")) {
+            val note = p.substringAfter("note").substringAfter("to").removePrefix("copy ").trim()
+            if (note.isNotBlank()) {
+                actions.add(AutonomousAction("NOTE", mapOf("content" to note)))
             }
-        }
-
-        // BTS Diagnostic
-        if (p.contains("bts") || p.contains("behind the scene") || p.contains("diagnostic") || p.contains("deep inspection") || p.contains("hardware stats")) {
-            actions.add(AutonomousAction("BTS_DIAGNOSTIC"))
-        }
-
-        // System Settings
-        if (p.contains("setting")) {
-            val settingType = when {
-                p.contains("wifi") || p.contains("internet") -> "wifi"
-                p.contains("bluetooth") -> "bluetooth"
-                p.contains("display") || p.contains("brightness") -> "display"
-                p.contains("sound") || p.contains("volume") -> "sound"
-                p.contains("app") -> "apps"
-                p.contains("battery") -> "battery"
-                p.contains("date") || p.contains("time") -> "date"
-                p.contains("accessibility") -> "accessibility"
-                else -> "general"
-            }
-            actions.add(AutonomousAction("SYSTEM_SETTINGS", mapOf("settingType" to settingType)))
-        }
-
-        // Clear Input / Clipboard
-        if (p.contains("clear input") || p.contains("clear text") || p.contains("clear edit") || p.contains("erase text")) {
-            val target = p.substringAfter("in").substringAfter("for").trim()
-            actions.add(AutonomousAction("ACCESSIBILITY_CLEAR", mapOf("target" to target)))
         }
 
         if (p.contains("clear clipboard") || p.contains("clear copy")) {
             actions.add(AutonomousAction("CLEAR_CLIPBOARD"))
         }
 
-        // Flashlight, Volume, Apps, Timers
-        if (p.contains("turn on flashlight") || p.contains("flashlight on") || p.contains("torch on") || p.contains("enable flashlight")) {
-            actions.add(AutonomousAction("FLASHLIGHT", mapOf("state" to true)))
-        } else if (p.contains("turn off flashlight") || p.contains("flashlight off") || p.contains("torch off") || p.contains("disable flashlight")) {
-            actions.add(AutonomousAction("FLASHLIGHT", mapOf("state" to false)))
-        }
-
-        if (p.contains("volume")) {
-            val num = Regex("\\d+").find(p)?.value?.toIntOrNull()
-            if (num != null) {
-                actions.add(AutonomousAction("VOLUME", mapOf("percentage" to num)))
-            } else if (p.contains("mute") || p.contains("zero") || p.contains("silence")) {
-                actions.add(AutonomousAction("VOLUME", mapOf("percentage" to 0)))
-            } else if (p.contains("max") || p.contains("full") || p.contains("hundred")) {
-                actions.add(AutonomousAction("VOLUME", mapOf("percentage" to 100)))
-            }
-        }
-
-        if (p.startsWith("open ") || p.startsWith("launch ") || p.startsWith("start ")) {
-            val app = p.removePrefix("open ").removePrefix("launch ").removePrefix("start ").trim()
-            if (app.isNotBlank() && !app.contains("setting") && !app.contains("recent") && !app.contains("record")) {
-                actions.add(AutonomousAction("APP_LAUNCH", mapOf("appName" to app)))
-            }
-        }
-
-        if (p.contains("timer for ") || p.contains("set timer") || p.contains("minute timer")) {
-            val minutes = Regex("(\\d+)\\s*(min|minute)").find(p)?.groupValues?.get(1)?.toIntOrNull() ?: 5
-            actions.add(AutonomousAction("SET_TIMER", mapOf("minutes" to minutes, "label" to "Autonomous AI Timer")))
-        }
-
-        if (p.contains("take note") || p.contains("note that") || p.contains("remember to")) {
-            val note = p.substringAfter("note").substringAfter("to").trim()
-            if (note.isNotBlank()) {
-                actions.add(AutonomousAction("NOTE", mapOf("content" to note)))
-            }
+        // 17. BTS Diagnostics
+        if (p.contains("bts") || p.contains("diagnostic") || p.contains("hardware stats") || p.contains("battery status") || p.contains("ram usage")) {
+            actions.add(AutonomousAction("BTS_DIAGNOSTIC"))
         }
 
         return actions

@@ -26,6 +26,7 @@ import android.os.VibratorManager
 import android.provider.AlarmClock
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
 import com.example.service.AutonomousAccessibilityService
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
@@ -131,6 +132,109 @@ class DeviceActionManager(private val context: Context) {
             if (max > 0) (current * 100) / max else 50
         } catch (e: Exception) {
             50
+        }
+    }
+
+    // MEDIA PLAYBACK CONTROLS
+    fun pauseMedia(): String {
+        return try {
+            val am = audioManager
+            val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)
+            val up = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)
+            am?.dispatchMediaKeyEvent(down)
+            am?.dispatchMediaKeyEvent(up)
+
+            // Also attempt on-screen pause button click if music app is open
+            val accessibilityService = AutonomousAccessibilityService.getInstance()
+            accessibilityService?.clickMediaButtonOnScreen("pause")
+
+            vibrate(40)
+            "Paused current media playback."
+        } catch (e: Exception) {
+            "Failed to pause media: ${e.message}"
+        }
+    }
+
+    fun playMedia(): String {
+        return try {
+            val am = audioManager
+            val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)
+            val up = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)
+            am?.dispatchMediaKeyEvent(down)
+            am?.dispatchMediaKeyEvent(up)
+
+            val accessibilityService = AutonomousAccessibilityService.getInstance()
+            accessibilityService?.clickMediaButtonOnScreen("play")
+
+            vibrate(40)
+            "Resumed media playback."
+        } catch (e: Exception) {
+            "Failed to resume media: ${e.message}"
+        }
+    }
+
+    fun togglePlayPause(): String {
+        return try {
+            val am = audioManager
+            val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            val up = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            am?.dispatchMediaKeyEvent(down)
+            am?.dispatchMediaKeyEvent(up)
+
+            vibrate(40)
+            "Toggled media play/pause state."
+        } catch (e: Exception) {
+            "Failed to toggle media: ${e.message}"
+        }
+    }
+
+    fun nextTrack(): String {
+        return try {
+            val am = audioManager
+            val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_NEXT)
+            val up = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_NEXT)
+            am?.dispatchMediaKeyEvent(down)
+            am?.dispatchMediaKeyEvent(up)
+
+            val accessibilityService = AutonomousAccessibilityService.getInstance()
+            accessibilityService?.clickMediaButtonOnScreen("next")
+
+            vibrate(40)
+            "Skipped to next media track."
+        } catch (e: Exception) {
+            "Failed to skip track: ${e.message}"
+        }
+    }
+
+    fun previousTrack(): String {
+        return try {
+            val am = audioManager
+            val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+            val up = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+            am?.dispatchMediaKeyEvent(down)
+            am?.dispatchMediaKeyEvent(up)
+
+            val accessibilityService = AutonomousAccessibilityService.getInstance()
+            accessibilityService?.clickMediaButtonOnScreen("previous")
+
+            vibrate(40)
+            "Returned to previous media track."
+        } catch (e: Exception) {
+            "Failed to skip to previous track: ${e.message}"
+        }
+    }
+
+    fun stopMedia(): String {
+        return try {
+            val am = audioManager
+            val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_STOP)
+            val up = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_STOP)
+            am?.dispatchMediaKeyEvent(down)
+            am?.dispatchMediaKeyEvent(up)
+            vibrate(40)
+            "Stopped media playback."
+        } catch (e: Exception) {
+            "Failed to stop media: ${e.message}"
         }
     }
 
@@ -270,9 +374,117 @@ class DeviceActionManager(private val context: Context) {
                         it.packageName.contains(cleanQuery, ignoreCase = true)
             }
 
-            // 2. Fuzzy aliases
+            // 2. Fuzzy aliases & Category Intents
             if (match == null) {
                 when {
+                    cleanQuery.contains("camera") || cleanQuery == "cam" || cleanQuery.contains("photo") -> {
+                        try {
+                            val camIntent = Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (camIntent.resolveActivity(pm) != null) {
+                                context.startActivity(camIntent)
+                                return "Opened Camera"
+                            }
+                        } catch (_: Exception) {}
+                        match = installedApps.firstOrNull { it.packageName.contains("camera") || it.appName.contains("camera", ignoreCase = true) }
+                    }
+                    cleanQuery.contains("music") || cleanQuery.contains("audio") || cleanQuery.contains("spotify") -> {
+                        try {
+                            val musicIntent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MUSIC).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (musicIntent.resolveActivity(pm) != null) {
+                                context.startActivity(musicIntent)
+                                return "Opened Music Player"
+                            }
+                        } catch (_: Exception) {}
+                        match = installedApps.firstOrNull { it.packageName.contains("music") || it.packageName.contains("spotify") || it.appName.contains("music", ignoreCase = true) }
+                    }
+                    cleanQuery.contains("gallery") || cleanQuery.contains("photos") -> {
+                        try {
+                            val galleryIntent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (galleryIntent.resolveActivity(pm) != null) {
+                                context.startActivity(galleryIntent)
+                                return "Opened Gallery / Photos"
+                            }
+                        } catch (_: Exception) {}
+                        match = installedApps.firstOrNull { it.packageName.contains("gallery") || it.packageName.contains("photos") || it.appName.contains("gallery", ignoreCase = true) }
+                    }
+                    cleanQuery.contains("calculator") || cleanQuery == "calc" -> {
+                        try {
+                            val calcIntent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALCULATOR).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (calcIntent.resolveActivity(pm) != null) {
+                                context.startActivity(calcIntent)
+                                return "Opened Calculator"
+                            }
+                        } catch (_: Exception) {}
+                        match = installedApps.firstOrNull { it.packageName.contains("calc") || it.appName.contains("calculator", ignoreCase = true) }
+                    }
+                    cleanQuery.contains("calendar") -> {
+                        try {
+                            val calIntent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (calIntent.resolveActivity(pm) != null) {
+                                context.startActivity(calIntent)
+                                return "Opened Calendar"
+                            }
+                        } catch (_: Exception) {}
+                        match = installedApps.firstOrNull { it.packageName.contains("calendar") || it.appName.contains("calendar", ignoreCase = true) }
+                    }
+                    cleanQuery.contains("clock") || cleanQuery.contains("alarm") -> {
+                        try {
+                            val alarmIntent = Intent(AlarmClock.ACTION_SHOW_ALARMS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (alarmIntent.resolveActivity(pm) != null) {
+                                context.startActivity(alarmIntent)
+                                return "Opened Clock & Alarms"
+                            }
+                        } catch (_: Exception) {}
+                        match = installedApps.firstOrNull { it.packageName.contains("clock") || it.packageName.contains("deskclock") || it.appName.contains("clock", ignoreCase = true) }
+                    }
+                    cleanQuery.contains("mail") || cleanQuery.contains("email") || cleanQuery.contains("gmail") -> {
+                        try {
+                            val emailIntent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_EMAIL).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (emailIntent.resolveActivity(pm) != null) {
+                                context.startActivity(emailIntent)
+                                return "Opened Email"
+                            }
+                        } catch (_: Exception) {}
+                        match = installedApps.firstOrNull { it.packageName.contains("gmail") || it.packageName.contains("email") }
+                    }
+                    cleanQuery.contains("maps") || cleanQuery.contains("navigation") || cleanQuery.contains("gps") -> {
+                        try {
+                            val mapsIntent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MAPS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (mapsIntent.resolveActivity(pm) != null) {
+                                context.startActivity(mapsIntent)
+                                return "Opened Maps"
+                            }
+                        } catch (_: Exception) {}
+                        match = installedApps.firstOrNull { it.packageName.contains("maps") || it.appName.contains("maps", ignoreCase = true) }
+                    }
+                    cleanQuery.contains("files") || cleanQuery.contains("file manager") -> {
+                        try {
+                            val filesIntent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_FILES).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (filesIntent.resolveActivity(pm) != null) {
+                                context.startActivity(filesIntent)
+                                return "Opened Files"
+                            }
+                        } catch (_: Exception) {}
+                        match = installedApps.firstOrNull { it.packageName.contains("file") || it.packageName.contains("documentsui") }
+                    }
                     cleanQuery.contains("google") || cleanQuery.contains("search") -> {
                         match = installedApps.firstOrNull { it.packageName.contains("quicksearchbox") }
                             ?: installedApps.firstOrNull { it.packageName.contains("chrome") }
@@ -286,14 +498,27 @@ class DeviceActionManager(private val context: Context) {
                     cleanQuery.contains("youtube") -> {
                         match = installedApps.firstOrNull { it.packageName.contains("youtube") }
                     }
-                    cleanQuery.contains("camera") -> {
-                        match = installedApps.firstOrNull { it.packageName.contains("camera") || it.appName.contains("camera", ignoreCase = true) }
-                    }
                     cleanQuery.contains("message") || cleanQuery.contains("sms") -> {
                         match = installedApps.firstOrNull { it.packageName.contains("messaging") || it.packageName.contains("mms") || it.appName.contains("message", ignoreCase = true) }
                     }
                     cleanQuery.contains("call") || cleanQuery.contains("dialer") || cleanQuery.contains("phone") -> {
                         match = installedApps.firstOrNull { it.packageName.contains("dialer") || it.packageName.contains("phone") }
+                    }
+                    cleanQuery.contains("contact") -> {
+                        try {
+                            val contactIntent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CONTACTS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (contactIntent.resolveActivity(pm) != null) {
+                                context.startActivity(contactIntent)
+                                return "Opened Contacts"
+                            }
+                        } catch (_: Exception) {}
+                        match = installedApps.firstOrNull { it.packageName.contains("contact") }
+                    }
+                    cleanQuery.contains("setting") -> {
+                        openSystemSettings("general")
+                        return "Opened Settings"
                     }
                 }
             }
@@ -438,12 +663,49 @@ class DeviceActionManager(private val context: Context) {
         val service = AutonomousAccessibilityService.getInstance()
             ?: return "Accessibility Service is not enabled. Please enable it in Settings to allow AI to type into apps."
 
-        val success = service.typeTextIntoInput(targetField, textToType)
+        val success = service.typeTextIntoInput(targetField, textToType, submitAfter = false)
         return if (success) {
             vibrate(40)
             "Successfully typed \"$textToType\" into ${targetField ?: "active input field"}."
         } else {
             "Could not find matching editable input field on screen."
+        }
+    }
+
+    fun typeAndSubmitScreenInput(targetField: String?, textToType: String): String {
+        val service = AutonomousAccessibilityService.getInstance()
+            ?: return "Accessibility Service is not enabled. Please enable it in Settings to type into apps."
+
+        val success = service.typeTextIntoInput(targetField, textToType, submitAfter = true)
+        return if (success) {
+            vibrate(40)
+            "Typed \"$textToType\" and triggered submit."
+        } else {
+            "Could not find editable field to type and submit."
+        }
+    }
+
+    fun focusScreenInput(targetField: String? = null): String {
+        val service = AutonomousAccessibilityService.getInstance()
+            ?: return "Accessibility Service is not enabled."
+        val success = service.focusInput(targetField)
+        return if (success) {
+            vibrate(30)
+            "Focused active input field on screen."
+        } else {
+            "Could not find editable input field on screen."
+        }
+    }
+
+    fun submitOrSendScreenInput(): String {
+        val service = AutonomousAccessibilityService.getInstance()
+            ?: return "Accessibility Service is not enabled."
+        val success = service.submitOrSend()
+        return if (success) {
+            vibrate(30)
+            "Triggered send/submit button."
+        } else {
+            "Could not find send/submit button on screen."
         }
     }
 

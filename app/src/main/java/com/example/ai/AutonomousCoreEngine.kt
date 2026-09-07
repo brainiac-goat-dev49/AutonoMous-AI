@@ -227,7 +227,8 @@ class AutonomousCoreEngine(
                 platform = preferencesManager.aiPlatform,
                 model = preferencesManager.selectedModel,
                 customApiKey = preferencesManager.customApiKey,
-                customEndpoint = preferencesManager.customApiEndpoint
+                customEndpoint = preferencesManager.customApiEndpoint,
+                isNetworkAvailable = telemetry.isNetworkConnected
             )
             finalAiResult = aiResult
 
@@ -246,20 +247,21 @@ class AutonomousCoreEngine(
             // Execute Actions with natural, user-friendly labels
             if (preferencesManager.isAutoActionsEnabled && aiResult.actionsToExecute.isNotEmpty()) {
                 for (action in aiResult.actionsToExecute) {
-                    when (action.type) {
-                        "SCREEN_RECORD_START" -> {
+                    val actType = action.type.uppercase().trim()
+                    when (actType) {
+                        "SCREEN_RECORD_START", "START_RECORDING", "RECORD_SCREEN" -> {
                             val started = screenRecorderManager.startScreenRecording()
                             executedActionsLog.add(if (started) "Started screen recording" else "Screen recording initialized")
                         }
-                        "SCREEN_RECORD_STOP" -> {
+                        "SCREEN_RECORD_STOP", "STOP_RECORDING" -> {
                             val msg = screenRecorderManager.stopScreenRecording()
                             executedActionsLog.add("Saved screen recording ($msg)")
                         }
-                        "TAKE_SCREENSHOT_ANALYZE" -> {
+                        "TAKE_SCREENSHOT_ANALYZE", "ANALYZE_SCREEN" -> {
                             val (success, info) = screenRecorderManager.captureAndSaveScreenshot()
                             executedActionsLog.add("Analyzed active screen")
                         }
-                        "TAP_COORDINATES" -> {
+                        "TAP_COORDINATES", "CLICK_COORDINATES" -> {
                             val x = (action.params["x"] as? Number)?.toFloat() ?: 500f
                             val y = (action.params["y"] as? Number)?.toFloat() ?: 500f
                             val a11y = AutonomousAccessibilityService.getInstance()
@@ -267,54 +269,54 @@ class AutonomousCoreEngine(
                             executedActionsLog.add("Tapped screen at ($x, $y)")
                             delay(400)
                         }
-                        "FLASHLIGHT" -> {
+                        "FLASHLIGHT", "TORCH", "TOGGLE_FLASHLIGHT" -> {
                             val state = action.params["state"] as? Boolean ?: true
                             deviceActionManager.toggleFlashlight(state)
                             executedActionsLog.add(if (state) "Turned flashlight on" else "Turned flashlight off")
                         }
-                        "VOLUME" -> {
+                        "VOLUME", "SET_VOLUME", "ADJUST_VOLUME" -> {
                             val pct = (action.params["percentage"] as? Number)?.toInt() ?: 70
                             deviceActionManager.setVolume(pct)
                             executedActionsLog.add("Set volume to $pct%")
                         }
-                        "WEB_SEARCH", "GOOGLE_SEARCH", "SEARCH_WEB" -> {
+                        "WEB_SEARCH", "GOOGLE_SEARCH", "SEARCH_WEB", "SEARCH_GOOGLE", "SEARCH" -> {
                             val q = action.params["query"] as? String ?: prompt
                             val res = deviceActionManager.performWebSearch(q)
                             executedActionsLog.add("Google Search: $q")
                             delay(600)
                         }
-                        "OPEN_URL", "BROWSER" -> {
+                        "OPEN_URL", "BROWSER", "URL" -> {
                             val url = action.params["url"] as? String ?: action.params["query"] as? String ?: "https://www.google.com"
                             val res = deviceActionManager.openUrl(url)
                             executedActionsLog.add("Opened $url")
                             delay(600)
                         }
-                        "YOUTUBE_SEARCH" -> {
+                        "YOUTUBE_SEARCH", "PLAY_YOUTUBE", "YOUTUBE" -> {
                             val q = action.params["query"] as? String ?: prompt
                             val res = deviceActionManager.searchYouTube(q)
                             executedActionsLog.add("YouTube: $q")
                             delay(600)
                         }
-                        "MAPS_SEARCH" -> {
+                        "MAPS_SEARCH", "SEARCH_MAPS", "MAPS", "DIRECTIONS" -> {
                             val q = action.params["query"] as? String ?: prompt
                             val res = deviceActionManager.searchMaps(q)
                             executedActionsLog.add("Maps: $q")
                             delay(600)
                         }
-                        "PLAY_STORE_SEARCH" -> {
+                        "PLAY_STORE_SEARCH", "SEARCH_PLAY_STORE", "PLAYSTORE" -> {
                             val q = action.params["query"] as? String ?: prompt
                             val res = deviceActionManager.searchPlayStore(q)
                             executedActionsLog.add("Play Store: $q")
                             delay(600)
                         }
-                        "SEND_SMS" -> {
+                        "SEND_SMS", "SMS", "TEXT_MESSAGE" -> {
                             val phone = action.params["phone"] as? String ?: action.params["number"] as? String ?: ""
                             val body = action.params["message"] as? String ?: action.params["body"] as? String ?: ""
                             deviceActionManager.sendSmsIntent(phone, body)
                             executedActionsLog.add("SMS to $phone: $body")
                             delay(500)
                         }
-                        "APP_LAUNCH" -> {
+                        "APP_LAUNCH", "OPEN_APP", "LAUNCH_APP", "START_APP" -> {
                             val appName = action.params["appName"] as? String ?: ""
                             if (appName.isNotBlank()) {
                                 deviceActionManager.launchAppByName(appName)
@@ -322,7 +324,55 @@ class AutonomousCoreEngine(
                                 delay(600)
                             }
                         }
-                        "ACCESSIBILITY_TYPE" -> {
+                        "MEDIA_PAUSE", "PAUSE_MUSIC", "PAUSE_PLAYBACK", "PAUSE_SONG", "STOP_MUSIC", "PAUSE" -> {
+                            val res = deviceActionManager.pauseMedia()
+                            executedActionsLog.add(res)
+                            delay(300)
+                        }
+                        "MEDIA_PLAY", "PLAY_MUSIC", "RESUME_MUSIC", "PLAY_SONG", "RESUME_PLAYBACK", "PLAY", "RESUME" -> {
+                            val res = deviceActionManager.playMedia()
+                            executedActionsLog.add(res)
+                            delay(300)
+                        }
+                        "MEDIA_PLAY_PAUSE", "TOGGLE_MUSIC", "MEDIA_TOGGLE" -> {
+                            val res = deviceActionManager.togglePlayPause()
+                            executedActionsLog.add(res)
+                            delay(300)
+                        }
+                        "MEDIA_NEXT", "NEXT_SONG", "NEXT_TRACK", "SKIP_SONG", "SKIP_TRACK" -> {
+                            val res = deviceActionManager.nextTrack()
+                            executedActionsLog.add(res)
+                            delay(300)
+                        }
+                        "MEDIA_PREVIOUS", "PREVIOUS_SONG", "PREV_SONG", "PREVIOUS_TRACK", "PREV_TRACK" -> {
+                            val res = deviceActionManager.previousTrack()
+                            executedActionsLog.add(res)
+                            delay(300)
+                        }
+                        "MEDIA_STOP" -> {
+                            val res = deviceActionManager.stopMedia()
+                            executedActionsLog.add(res)
+                            delay(300)
+                        }
+                        "TYPE_AND_SUBMIT", "TYPE_SUBMIT", "WRITE_AND_SEND", "SEARCH_IN_APP" -> {
+                            val target = action.params["target"] as? String
+                            val text = action.params["text"] as? String ?: ""
+                            val res = deviceActionManager.typeAndSubmitScreenInput(target, text)
+                            executedActionsLog.add(res)
+                            delay(500)
+                        }
+                        "FOCUS_INPUT", "ACTIVATE_INPUT", "CLICK_INPUT" -> {
+                            val target = action.params["target"] as? String
+                            val res = deviceActionManager.focusScreenInput(target)
+                            executedActionsLog.add(res)
+                            delay(300)
+                        }
+                        "SUBMIT_INPUT", "PRESS_ENTER", "PRESS_SEND", "PRESS_SEARCH", "SUBMIT" -> {
+                            val res = deviceActionManager.submitOrSendScreenInput()
+                            executedActionsLog.add(res)
+                            delay(400)
+                        }
+                        "ACCESSIBILITY_TYPE", "TYPE", "INPUT_TEXT", "WRITE_TEXT" -> {
                             val target = action.params["target"] as? String
                             val text = action.params["text"] as? String ?: ""
                             deviceActionManager.typeIntoScreenInput(target, text)
@@ -330,18 +380,18 @@ class AutonomousCoreEngine(
                             executedActionsLog.add("Typed \"$text\" into $fieldDesc")
                             delay(400)
                         }
-                        "ACCESSIBILITY_CLICK" -> {
+                        "ACCESSIBILITY_CLICK", "CLICK", "TAP" -> {
                             val target = action.params["target"] as? String ?: ""
                             deviceActionManager.clickScreenButton(target)
                             executedActionsLog.add("Tapped \"$target\"")
                             delay(500)
                         }
-                        "ACCESSIBILITY_CLEAR" -> {
+                        "ACCESSIBILITY_CLEAR", "CLEAR_INPUT" -> {
                             val target = action.params["target"] as? String
                             deviceActionManager.clearScreenInput(target)
                             executedActionsLog.add("Cleared text in ${target ?: "input field"}")
                         }
-                        "ACCESSIBILITY_SCROLL", "SCROLL" -> {
+                        "ACCESSIBILITY_SCROLL", "SCROLL", "SWIPE" -> {
                             val dir = action.params["direction"] as? String ?: "DOWN"
                             val service = AutonomousAccessibilityService.getInstance()
                             when {
@@ -372,74 +422,112 @@ class AutonomousCoreEngine(
                             executedActionsLog.add("Scrolled to top")
                             delay(400)
                         }
-                        "OPEN_RECENTS" -> {
+                        "ACCESSIBILITY_GLOBAL" -> {
+                            val subAction = action.params["action"] as? String ?: action.params["target"] as? String ?: "HOME"
+                            when (subAction.uppercase()) {
+                                "HOME" -> {
+                                    deviceActionManager.goHome()
+                                    executedActionsLog.add("Navigated Home")
+                                }
+                                "BACK" -> {
+                                    deviceActionManager.goBack()
+                                    executedActionsLog.add("Navigated Back")
+                                }
+                                "RECENTS", "RECENT_APPS" -> {
+                                    deviceActionManager.openRecentApps()
+                                    executedActionsLog.add("Opened recent apps")
+                                }
+                                "NOTIFICATIONS" -> {
+                                    deviceActionManager.openNotifications()
+                                    executedActionsLog.add("Opened notifications")
+                                }
+                                "QUICK_SETTINGS" -> {
+                                    deviceActionManager.openQuickSettings()
+                                    executedActionsLog.add("Opened quick settings")
+                                }
+                                "LOCK", "LOCK_SCREEN" -> {
+                                    deviceActionManager.lockScreen()
+                                    executedActionsLog.add("Locked device screen")
+                                }
+                                "SCREENSHOT" -> {
+                                    deviceActionManager.takeScreenshot()
+                                    executedActionsLog.add("Captured screenshot")
+                                }
+                                else -> {
+                                    deviceActionManager.goHome()
+                                    executedActionsLog.add("Navigated Home")
+                                }
+                            }
+                            delay(400)
+                        }
+                        "OPEN_RECENTS", "RECENTS", "RECENT_APPS" -> {
                             deviceActionManager.openRecentApps()
                             executedActionsLog.add("Opened recent apps")
                             delay(400)
                         }
-                        "GO_HOME" -> {
+                        "GO_HOME", "HOME", "NAVIGATE_HOME" -> {
                             deviceActionManager.goHome()
                             executedActionsLog.add("Navigated Home")
                             delay(400)
                         }
-                        "GO_BACK" -> {
+                        "GO_BACK", "BACK", "NAVIGATE_BACK" -> {
                             deviceActionManager.goBack()
                             executedActionsLog.add("Navigated Back")
                             delay(400)
                         }
-                        "OPEN_NOTIFICATIONS" -> {
+                        "OPEN_NOTIFICATIONS", "NOTIFICATIONS" -> {
                             deviceActionManager.openNotifications()
                             executedActionsLog.add("Opened notifications")
                         }
-                        "OPEN_QUICK_SETTINGS" -> {
+                        "OPEN_QUICK_SETTINGS", "QUICK_SETTINGS" -> {
                             deviceActionManager.openQuickSettings()
                             executedActionsLog.add("Opened quick settings")
                         }
-                        "TAKE_SCREENSHOT" -> {
+                        "TAKE_SCREENSHOT", "SCREENSHOT" -> {
                             deviceActionManager.takeScreenshot()
                             executedActionsLog.add("Captured screenshot")
                         }
-                        "LOCK_SCREEN" -> {
+                        "LOCK_SCREEN", "LOCK" -> {
                             deviceActionManager.lockScreen()
                             executedActionsLog.add("Locked device screen")
                         }
-                        "SEARCH_CONTACT" -> {
+                        "SEARCH_CONTACT", "FIND_CONTACT", "CONTACT_SEARCH" -> {
                             val q = action.params["query"] as? String ?: ""
                             val res = deviceActionManager.searchAndFormatContacts(q)
                             executedActionsLog.add("Searched contact: $q")
                         }
-                        "CALL_CONTACT" -> {
+                        "CALL_CONTACT", "CALL", "DIAL", "PHONE_CALL" -> {
                             val q = action.params["query"] as? String ?: ""
                             deviceActionManager.callOrDialContact(q)
                             executedActionsLog.add("Dialed $q")
                         }
-                        "BTS_DIAGNOSTIC" -> {
+                        "BTS_DIAGNOSTIC", "DIAGNOSTIC", "BATTERY_STATUS", "SYSTEM_STATUS" -> {
                             val diag = deviceActionManager.getBtsDiagnostic()
                             executedActionsLog.add("Diagnostics: ${diag.batteryPercent}% battery, ${diag.ramUsedMb}MB RAM used")
                         }
-                        "SYSTEM_SETTINGS" -> {
+                        "SYSTEM_SETTINGS", "OPEN_SETTINGS", "SETTINGS" -> {
                             val type = action.params["settingType"] as? String ?: "general"
                             deviceActionManager.openSystemSettings(type)
                             executedActionsLog.add("Opened $type settings")
                         }
-                        "CLEAR_CLIPBOARD" -> {
+                        "CLEAR_CLIPBOARD", "CLIPBOARD_CLEAR" -> {
                             deviceActionManager.clearClipboard()
                             executedActionsLog.add("Cleared clipboard")
                         }
-                        "SET_TIMER" -> {
+                        "SET_TIMER", "TIMER", "ALARM", "SET_ALARM" -> {
                             val minutes = (action.params["minutes"] as? Number)?.toInt() ?: 5
                             val label = action.params["label"] as? String ?: "Autonomous Task"
                             deviceActionManager.setAlarmOrTimer(minutes, label)
                             executedActionsLog.add("Set timer for $minutes min")
                         }
-                        "NOTE" -> {
+                        "NOTE", "TAKE_NOTE", "COPY_NOTE" -> {
                             val note = action.params["content"] as? String ?: ""
                             if (note.isNotBlank()) {
                                 deviceActionManager.copyToClipboard(note, "Autonomous Note")
                                 executedActionsLog.add("Saved note to clipboard")
                             }
                         }
-                        "SCHEDULE_TASK" -> {
+                        "SCHEDULE_TASK", "SCHEDULE" -> {
                             val title = action.params["title"] as? String ?: "Autonomous Scheduled Task"
                             val directive = action.params["prompt"] as? String ?: prompt
                             val delayMin = (action.params["delayMinutes"] as? Number)?.toInt() ?: 60

@@ -205,40 +205,93 @@ class AutonomousAccessibilityService : AccessibilityService() {
         return results
     }
 
-    fun typeTextIntoInput(targetHintOrId: String?, textToType: String): Boolean {
+    fun typeTextIntoInput(targetHintOrId: String?, textToType: String, submitAfter: Boolean = false): Boolean {
         val root = rootInActiveWindow ?: return false
 
-        // 1. Search for specific node matching target hint/ID/text
-        val targetNode = if (!targetHintOrId.isNullOrBlank()) {
-            findEditableNode(root, targetHintOrId)
+        // 1. Check currently focused node first if no specific target is requested
+        var targetNode: AccessibilityNodeInfo? = null
+        if (targetHintOrId.isNullOrBlank()) {
+            targetNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: findFirstEditableNode(root)
         } else {
-            findFirstEditableNode(root)
+            targetNode = findEditableNode(root, targetHintOrId)
+                ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: findFirstEditableNode(root)
         }
 
         if (targetNode != null) {
+            // Focus and activate the input field
+            targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+
             val bundle = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
             }
-            val result = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
+            var result = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
             if (!result) {
-                // Fallback: clipboard paste
-                targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                // Clipboard paste fallback
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 clipboard?.setPrimaryClip(ClipData.newPlainText("AI_TYPE", textToType))
-                targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                result = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             }
+
+            if (submitAfter) {
+                // Look for Send / Search / Submit buttons
+                findClickableNode(root, "send")?.let { performClickOnNodeOrParent(it) }
+                    ?: findClickableNode(root, "search")?.let { performClickOnNodeOrParent(it) }
+                    ?: findClickableNode(root, "submit")?.let { performClickOnNodeOrParent(it) }
+                    ?: findClickableNode(root, "go")?.let { performClickOnNodeOrParent(it) }
+            }
+
             return true
         }
 
-        // 2. Fallback to currently focused node
-        val focusedNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focusedNode != null) {
-            val bundle = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
-            }
-            return focusedNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
-        }
+        return false
+    }
 
+    fun focusInput(targetHintOrId: String? = null): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val node = if (!targetHintOrId.isNullOrBlank()) {
+            findEditableNode(root, targetHintOrId) ?: findFirstEditableNode(root)
+        } else {
+            findFirstEditableNode(root)
+        }
+        if (node != null) {
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            return true
+        }
+        return false
+    }
+
+    fun submitOrSend(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val sendNode = findClickableNode(root, "send")
+            ?: findClickableNode(root, "search")
+            ?: findClickableNode(root, "submit")
+            ?: findClickableNode(root, "enter")
+            ?: findClickableNode(root, "done")
+        if (sendNode != null) {
+            return performClickOnNodeOrParent(sendNode)
+        }
+        return false
+    }
+
+    fun clickMediaButtonOnScreen(mediaCommand: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val targets = when (mediaCommand.lowercase()) {
+            "pause" -> listOf("pause", "pause button", "stop", "pause music", "pause playback")
+            "play", "resume" -> listOf("play", "play button", "resume", "play music", "resume playback")
+            "next", "skip" -> listOf("next", "skip", "next track", "next song", "forward")
+            "previous", "prev" -> listOf("previous", "previous track", "previous song", "rewind", "prev")
+            else -> listOf(mediaCommand)
+        }
+        for (t in targets) {
+            val node = findClickableNode(root, t)
+            if (node != null) {
+                return performClickOnNodeOrParent(node)
+            }
+        }
         return false
     }
 
