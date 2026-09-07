@@ -28,3 +28,12 @@ val TextMuted = Color(0xFF64748B)
 val GlassBackground = Color(0xCC0F172A)
 val GlassBorder = Color(0x4D00E5FF)
 
+// Ella Assistant Style Gradients & Card Tints
+val EllaGradient1 = Color(0xFF9D85FF)
+val EllaGradient2 = Color(0xFF5785FF)
+val EllaGradient3 = Color(0xFF00D2FF)
+val EllaGradient4 = Color(0xFFFF6584)
+val EllaCardBg = Color(0xFFEFF3FE)
+val EllaCardDarkBg = Color(0xFF1E2438)
+val EllaBubbleUser = Color(0xFF7087FF)
+

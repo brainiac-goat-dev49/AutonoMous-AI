@@ -91,6 +91,13 @@ class AutonomousCoreEngine(
         }
     }
 
+    fun deleteChatMessage(id: String) {
+        engineScope.launch {
+            repository.deleteChatMessageById(id)
+            _chatMessages.value = _chatMessages.value.filter { it.id != id }
+        }
+    }
+
     fun addChatMessage(msg: HudChatMessage) {
         engineScope.launch {
             repository.insertChatMessage(msg)

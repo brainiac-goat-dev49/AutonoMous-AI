@@ -1,6 +1,8 @@
 package com.example.service
 
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
@@ -9,6 +11,7 @@ import android.os.IBinder
 import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -19,10 +22,12 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,9 +41,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -51,21 +56,25 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.FlashlightOn
-import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.OpenInFull
-import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.SmartToy
-import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.filled.VolumeMute
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -79,11 +88,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,14 +97,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -116,17 +122,22 @@ import com.example.AutonomousApp
 import com.example.data.AutonomousLog
 import com.example.data.HudChatMessage
 import com.example.device.SpeechRecognitionHelper
-import com.example.ui.theme.AmberWarning
-import com.example.ui.theme.CyanGlow
+import com.example.ui.components.ChatHistorySidebar
+import com.example.ui.components.VoiceSynthesizerDots
 import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.DarkBackground
 import com.example.ui.theme.DarkBorder
 import com.example.ui.theme.DarkSurface
 import com.example.ui.theme.DarkSurfaceHighlight
 import com.example.ui.theme.DarkSurfaceVariant
+import com.example.ui.theme.EllaBubbleUser
+import com.example.ui.theme.EllaCardBg
+import com.example.ui.theme.EllaCardDarkBg
+import com.example.ui.theme.EllaGradient1
+import com.example.ui.theme.EllaGradient2
+import com.example.ui.theme.EllaGradient3
+import com.example.ui.theme.EllaGradient4
 import com.example.ui.theme.EmeraldSuccess
-import com.example.ui.theme.GlassBackground
-import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.PurpleAccent
 import com.example.ui.theme.RoseDanger
@@ -136,10 +147,6 @@ import com.example.ui.theme.TextSecondary
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import kotlin.math.roundToInt
 
 class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
 
@@ -151,7 +158,6 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
     private var windowManager: WindowManager? = null
     private var overlayView: ComposeView? = null
     private var isOverlayAttached = false
-    private var isWindowMinimized = false
     private var windowLayoutParams: WindowManager.LayoutParams? = null
 
     private val lifecycleRegistry = LifecycleRegistry(this)
@@ -194,18 +200,18 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+        // Full Screen Transparent Overlay
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
             layoutType,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = 10
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN or
+            gravity = Gravity.CENTER
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
                     WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
         }
 
@@ -218,7 +224,7 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
 
             setContent {
                 MyApplicationTheme {
-                    AutonomousHudOverlay(
+                    AutonomousEllaOverlayContent(
                         onDismiss = { hideOverlay() },
                         onExecuteCommand = { cmd ->
                             CoroutineScope(Dispatchers.IO).launch {
@@ -228,9 +234,6 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
                                     speakOutput = true
                                 )
                             }
-                        },
-                        onToggleMinimize = { minimized ->
-                            updateWindowMode(minimized)
                         }
                     )
                 }
@@ -242,37 +245,6 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
             isOverlayAttached = true
         } catch (e: Exception) {
             e.printStackTrace()
-        }
-    }
-
-    private fun updateWindowMode(minimized: Boolean) {
-        isWindowMinimized = minimized
-        val params = windowLayoutParams ?: return
-        if (minimized) {
-            params.width = WindowManager.LayoutParams.WRAP_CONTENT
-            params.height = WindowManager.LayoutParams.WRAP_CONTENT
-            params.gravity = Gravity.TOP or Gravity.END
-            params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-            params.x = 24
-            params.y = 120
-        } else {
-            params.width = WindowManager.LayoutParams.MATCH_PARENT
-            params.height = WindowManager.LayoutParams.WRAP_CONTENT
-            params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            params.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
-            params.x = 0
-            params.y = 30
-        }
-
-        if (isOverlayAttached && overlayView != null) {
-            try {
-                windowManager?.updateViewLayout(overlayView, params)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
         }
     }
 
@@ -302,32 +274,35 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun AutonomousHudOverlay(
+fun AutonomousEllaOverlayContent(
     onDismiss: () -> Unit,
-    onExecuteCommand: (String) -> Unit,
-    onToggleMinimize: (Boolean) -> Unit
+    onExecuteCommand: (String) -> Unit
 ) {
-    var isMinimized by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     var chatInputText by remember { mutableStateOf("") }
     var isListeningToSpeech by remember { mutableStateOf(false) }
-    var speechRecognizedDraft by remember { mutableStateOf("") }
+    var isHistoryOpen by remember { mutableStateOf(false) }
+    var isThoughtExpanded by remember { mutableStateOf(false) }
+    var isFeedbackGiven by remember { mutableStateOf<Boolean?>(null) }
+    var hasCopiedLastResponse by remember { mutableStateOf(false) }
 
     val isExecuting by AutonomousApp.coreEngine.isExecuting.collectAsState()
     val statusMessage by AutonomousApp.coreEngine.currentStatusMessage.collectAsState()
     val isSpeaking by AutonomousApp.ttsManager.isSpeaking.collectAsState()
     val chatMessages by AutonomousApp.coreEngine.chatMessages.collectAsState()
+    val activePackage by AutonomousAccessibilityService.currentActivePackage.collectAsState()
 
     val keyboardController = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
 
-    // Auto-scroll to bottom on new messages
+    // Auto-scroll to latest message
     LaunchedEffect(chatMessages.size) {
         if (chatMessages.isNotEmpty()) {
             listState.animateScrollToItem(chatMessages.size - 1)
         }
     }
 
-    // Speech helper for interactive HUD listening
+    // Interactive speech recognition helper
     var speechHelper by remember { mutableStateOf<SpeechRecognitionHelper?>(null) }
 
     DisposableEffect(Unit) {
@@ -337,7 +312,6 @@ fun AutonomousHudOverlay(
                 isListeningToSpeech = true
             },
             onCommandReceived = { cmd ->
-                speechRecognizedDraft = cmd
                 isListeningToSpeech = false
                 if (cmd.isNotBlank()) {
                     onExecuteCommand(cmd)
@@ -351,541 +325,730 @@ fun AutonomousHudOverlay(
         }
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "hud_pulse")
-    val pulseScale by infiniteTransition.animateFloat(
-        initialValue = 0.95f,
+    val infiniteTransition = rememberInfiniteTransition(label = "ella_pulse")
+    val pulseGlow by infiniteTransition.animateFloat(
+        initialValue = 0.9f,
         targetValue = 1.15f,
         animationSpec = infiniteRepeatable(
-            animation = tween(1100, easing = FastOutSlowInEasing),
+            animation = tween(1000, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "pulse"
+        label = "glow"
     )
 
-    if (isMinimized) {
-        // MINIMIZED FLOATING BUBBLE
-        Surface(
+    val gradientBorder = remember {
+        Brush.horizontalGradient(
+            listOf(
+                EllaGradient1,
+                EllaGradient2,
+                EllaGradient3,
+                EllaGradient4
+            )
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.45f))
+    ) {
+        // Main Transparent Content Column
+        Column(
             modifier = Modifier
-                .padding(8.dp)
-                .clip(CircleShape)
-                .border(2.dp, CyanPrimary, CircleShape)
-                .clickable {
-                    isMinimized = false
-                    onToggleMinimize(false)
-                },
-            color = GlassBackground,
-            shadowElevation = 12.dp
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
+            // 1. TOP BAR (Chat History Icon, Active App Context, Close Icon)
             Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(
+                // Chat History Button
+                IconButton(
+                    onClick = { isHistoryOpen = true },
                     modifier = Modifier
-                        .size(24.dp)
-                        .scale(if (isListeningToSpeech || isExecuting || isSpeaking) pulseScale else 1f)
+                        .size(38.dp)
                         .clip(CircleShape)
-                        .background(
-                            Brush.radialGradient(listOf(CyanPrimary, PurpleAccent))
-                        ),
-                    contentAlignment = Alignment.Center
+                        .background(DarkSurfaceVariant.copy(alpha = 0.8f))
+                        .border(1.dp, DarkBorder, CircleShape)
                 ) {
                     Icon(
-                        imageVector = if (isListeningToSpeech) Icons.Default.Mic else Icons.Default.SmartToy,
-                        contentDescription = null,
-                        tint = DarkBackground,
-                        modifier = Modifier.size(14.dp)
+                        imageVector = Icons.Default.History,
+                        contentDescription = "Chat History",
+                        tint = EllaGradient1,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
-
-                Text(
-                    text = if (isExecuting) "Processing..." else if (isListeningToSpeech) "Listening..." else "HUD Chat",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    ),
-                    color = CyanPrimary
-                )
-
-                Spacer(modifier = Modifier.width(4.dp))
-
-                Icon(
-                    imageVector = Icons.Default.OpenInFull,
-                    contentDescription = "Expand HUD",
-                    tint = TextSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-        }
-    } else {
-        // FULL INTERACTIVE HUD CHAT INTERFACE
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .imePadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .border(
-                    1.5.dp,
-                    Brush.horizontalGradient(listOf(CyanPrimary, PurpleAccent, CyanPrimary)),
-                    RoundedCornerShape(24.dp)
-                ),
-            color = GlassBackground,
-            shadowElevation = 20.dp
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp)
-            ) {
-                // Header Bar with Status & Actions
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                // Active App / Context Indicator Pill
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(DarkSurfaceVariant.copy(alpha = 0.85f))
+                        .border(1.dp, DarkBorder, RoundedCornerShape(16.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
-                                .size(10.dp)
-                                .scale(if (isExecuting || isSpeaking) pulseScale else 1f)
+                                .size(8.dp)
                                 .clip(CircleShape)
                                 .background(if (isExecuting || isSpeaking) EmeraldSuccess else CyanPrimary)
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        val cleanPkg = activePackage.substringAfterLast(".").replaceFirstChar { it.uppercase() }
                         Text(
-                            text = "AUTONOMOUS AI // HUD CHAT",
-                            style = MaterialTheme.typography.labelMedium.copy(
+                            text = if (cleanPkg.isNotBlank() && cleanPkg != "Launcher") "App: $cleanPkg" else "Autonomous Ella",
+                            style = MaterialTheme.typography.labelSmall.copy(
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.2.sp,
-                                fontFamily = FontFamily.Monospace
+                                fontSize = 11.sp
                             ),
-                            color = CyanPrimary
+                            color = TextPrimary
                         )
                     }
+                }
 
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        // Clear chat button
-                        IconButton(
-                            onClick = {
-                                AutonomousApp.coreEngine.clearChatHistory()
-                            },
-                            modifier = Modifier.size(28.dp)
+                // Close Button
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(DarkSurfaceVariant.copy(alpha = 0.8f))
+                        .border(1.dp, DarkBorder, CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close Overlay",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 2. CONVERSATION VIEW (Floating User Bubble + Ella Assistant Card)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Show conversation stream
+                items(chatMessages.takeLast(6), key = { it.id }) { msg ->
+                    if (msg.isUser) {
+                        // User Prompt Bubble (Top right aligned pill with edit indicator)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.DeleteSweep,
-                                contentDescription = "Clear Chat",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(EllaBubbleUser)
+                                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = msg.text,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = FontWeight.Medium,
+                                            fontSize = 14.sp
+                                        ),
+                                        color = Color.White
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = null,
+                                        tint = Color.White.copy(alpha = 0.7f),
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                            }
                         }
-
-                        Spacer(modifier = Modifier.width(4.dp))
-
-                        // Minimize button
-                        IconButton(
-                            onClick = {
-                                isMinimized = true
-                                onToggleMinimize(true)
+                    } else {
+                        // Assistant Message Card (Translucent container matching Tecno Ella screenshot)
+                        EllaAssistantMessageCard(
+                            message = msg,
+                            isSpeaking = isSpeaking,
+                            onToggleSpeak = {
+                                if (isSpeaking) {
+                                    AutonomousApp.ttsManager.stop()
+                                } else {
+                                    AutonomousApp.ttsManager.speak(msg.text)
+                                }
                             },
-                            modifier = Modifier.size(28.dp)
+                            onCopy = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val clip = ClipData.newPlainText("Assistant Response", msg.text)
+                                clipboard.setPrimaryClip(clip)
+                                AutonomousApp.deviceActionManager.vibrate(30)
+                                Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                            },
+                            onExecutePrompt = onExecuteCommand
+                        )
+                    }
+                }
+
+                if (isExecuting) {
+                    item {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(DarkSurfaceVariant.copy(alpha = 0.85f))
+                                .border(1.dp, DarkBorder, RoundedCornerShape(16.dp))
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.KeyboardArrowDown,
-                                contentDescription = "Minimize HUD",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(20.dp)
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = EllaGradient1
                             )
-                        }
-
-                        Spacer(modifier = Modifier.width(4.dp))
-
-                        // Close HUD button
-                        IconButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Close HUD",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(18.dp)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = statusMessage.ifBlank { "Analyzing screen & executing autonomous actions..." },
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                color = TextPrimary
                             )
                         }
                     }
                 }
+            }
 
-                Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-                // Scrollable Chat Message Stream
-                LazyColumn(
-                    state = listState,
+            // 3. BOTTOM SECTION (Model Tag, Suggestions Row, Gradient Border Capsule)
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.Start
+            ) {
+                // Model Tag Pill (e.g. DeepSeek-R1 / Autonomous AI)
+                Box(
+                    modifier = Modifier
+                        .padding(start = 12.dp, bottom = 8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.White.copy(alpha = 0.95f))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "DeepSeek-R1",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp
+                        ),
+                        color = Color(0xFF4338CA)
+                    )
+                }
+
+                // Horizontal Scrolling Prompt Suggestions (Right above input section)
+                val suggestions = listOf(
+                    "Champions Final: FREE 100MB 🔥",
+                    "GTA 6 Changes Gun Mechanics for Realism! 🎮",
+                    "Pause current playing music 🎵",
+                    "Resume music playback ▶️",
+                    "Battery & Memory Diagnostic ⚡",
+                    "Search YouTube for Relax Lofi 🎧",
+                    "Toggle device flashlight 💡",
+                    "Scroll to bottom of active screen 📜"
+                )
+
+                LazyRow(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 90.dp, max = 220.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(DarkBackground.copy(alpha = 0.65f))
-                        .border(1.dp, DarkBorder, RoundedCornerShape(14.dp))
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(chatMessages, key = { it.id }) { msg ->
-                        HudChatBubble(message = msg)
-                    }
-
-                    if (isExecuting) {
-                        item {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(vertical = 4.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp,
-                                    color = CyanPrimary
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = statusMessage,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                                    color = TextSecondary
-                                )
-                            }
+                    items(suggestions) { suggestion ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(Color.White.copy(alpha = 0.92f))
+                                .border(1.dp, Color.White.copy(alpha = 0.3f), RoundedCornerShape(20.dp))
+                                .clickable {
+                                    val cmd = when {
+                                        suggestion.contains("Pause") -> "Pause the current playing music"
+                                        suggestion.contains("Resume") -> "Resume music playback"
+                                        suggestion.contains("Diagnostic") -> "Check battery percentage, RAM, and diagnostic"
+                                        suggestion.contains("YouTube") -> "Search YouTube for relax lofi chill beats"
+                                        suggestion.contains("flashlight") -> "Toggle device flashlight"
+                                        suggestion.contains("Scroll") -> "Scroll to bottom of active screen"
+                                        suggestion.contains("Champions") -> "Search latest news on Champions Final 100MB"
+                                        suggestion.contains("GTA 6") -> "Search news about GTA 6 gun mechanics realism"
+                                        else -> suggestion
+                                    }
+                                    onExecuteCommand(cmd)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = suggestion,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = Color(0xFF1E293B)
+                            )
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Quick Directive Suggestion Chips
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                // Capsule Input Bar with Illuminated Gradient Border
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(32.dp))
+                        .border(1.8.dp, gradientBorder, RoundedCornerShape(32.dp)),
+                    color = Color.White.copy(alpha = 0.95f),
+                    shadowElevation = 16.dp
                 ) {
-                    val quickPrompts = listOf(
-                        Pair("Diagnostic", Icons.Default.Speed),
-                        Pair("Flashlight", Icons.Default.FlashlightOn),
-                        Pair("Briefing", Icons.Default.Sensors),
-                        Pair("Set 5m Timer", Icons.Default.Timer),
-                        Pair("Battery Info", Icons.Default.AutoAwesome)
-                    )
-
-                    items(quickPrompts) { (label, icon) ->
-                        AssistChip(
-                            onClick = {
-                                val command = when (label) {
-                                    "Diagnostic" -> "Provide a complete system diagnostic, battery, RAM and memory health check"
-                                    "Flashlight" -> {
-                                        AutonomousApp.deviceActionManager.toggleFlashlight()
-                                        "Toggle device flashlight torch"
-                                    }
-                                    "Briefing" -> "Give me an executive briefing of the current time, device status, and schedule for today"
-                                    "Set 5m Timer" -> "Set a timer for 5 minutes"
-                                    "Battery Info" -> "Check device battery percentage, charging state, and remaining capacity"
-                                    else -> label
-                                }
-                                onExecuteCommand(command)
-                            },
-                            label = { Text(label, fontSize = 11.sp) },
-                            leadingIcon = {
-                                Icon(
-                                    icon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(12.dp),
-                                    tint = CyanPrimary
-                                )
-                            },
-                            colors = AssistChipDefaults.assistChipColors(
-                                containerColor = DarkSurfaceHighlight,
-                                labelColor = TextPrimary
-                            ),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, DarkBorder),
-                            shape = RoundedCornerShape(12.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Chat Input Bar with Text Field, Mic and Send
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = chatInputText,
-                        onValueChange = { chatInputText = it },
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                        placeholder = {
-                            Text(
-                                if (isListeningToSpeech) "Listening to voice..." else "Type chat or directive...",
-                                fontSize = 13.sp,
-                                color = TextMuted
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Synthesizer Dots when listening and input is empty
+                        if (isListeningToSpeech && chatInputText.isBlank()) {
+                            VoiceSynthesizerDots(
+                                isListening = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(vertical = 12.dp)
                             )
-                        },
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            color = TextPrimary,
-                            fontSize = 13.sp
-                        ),
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(
-                            onSend = {
-                                if (chatInputText.isNotBlank() && !isExecuting) {
-                                    val textToSend = chatInputText.trim()
-                                    chatInputText = ""
-                                    keyboardController?.hide()
-                                    onExecuteCommand(textToSend)
+                        } else {
+                            // Text Input Field
+                            OutlinedTextField(
+                                value = chatInputText,
+                                onValueChange = { chatInputText = it },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 44.dp),
+                                placeholder = {
+                                    Text(
+                                        text = if (isListeningToSpeech) "Listening to your voice..." else "Feel free to ask me any questions...",
+                                        fontSize = 13.sp,
+                                        color = Color(0xFF94A3B8)
+                                    )
+                                },
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = Color(0xFF1E293B),
+                                    fontSize = 13.sp
+                                ),
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(
+                                    onSend = {
+                                        if (chatInputText.isNotBlank() && !isExecuting) {
+                                            val toSend = chatInputText.trim()
+                                            chatInputText = ""
+                                            keyboardController?.hide()
+                                            onExecuteCommand(toSend)
+                                        }
+                                    }
+                                ),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = Color.Transparent,
+                                    unfocusedBorderColor = Color.Transparent,
+                                    focusedContainerColor = Color.Transparent,
+                                    unfocusedContainerColor = Color.Transparent,
+                                    cursorColor = EllaGradient1
+                                )
+                            )
+                        }
+
+                        // Right Controls: Keyboard Switch / Mic / Send Plane
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            // Dynamic Action Icon (Mic when empty -> Send Plane when typing)
+                            if (chatInputText.isNotBlank()) {
+                                IconButton(
+                                    onClick = {
+                                        if (!isExecuting) {
+                                            val toSend = chatInputText.trim()
+                                            chatInputText = ""
+                                            keyboardController?.hide()
+                                            onExecuteCommand(toSend)
+                                        }
+                                    },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "Send Message",
+                                        tint = EllaGradient1,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = {
+                                        if (isListeningToSpeech) {
+                                            speechHelper?.stopListening()
+                                            isListeningToSpeech = false
+                                        } else {
+                                            speechHelper?.startListening(continuous = false)
+                                            isListeningToSpeech = true
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .scale(if (isListeningToSpeech) pulseGlow else 1f)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isListeningToSpeech) Icons.Default.GraphicEq else Icons.Default.Mic,
+                                        contentDescription = "Microphone",
+                                        tint = if (isListeningToSpeech) EllaGradient4 else Color(0xFF64748B),
+                                        modifier = Modifier.size(22.dp)
+                                    )
                                 }
                             }
-                        ),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = CyanPrimary,
-                            unfocusedBorderColor = DarkBorder,
-                            focusedContainerColor = DarkSurface,
-                            unfocusedContainerColor = DarkSurface
-                        )
-                    )
 
-                    Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(2.dp))
 
-                    // Voice Mic Button
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .scale(if (isListeningToSpeech) pulseScale else 1f)
-                            .clip(CircleShape)
-                            .background(if (isListeningToSpeech) AmberWarning else DarkSurfaceHighlight)
-                            .border(1.dp, if (isListeningToSpeech) AmberWarning else DarkBorder, CircleShape)
-                            .clickable {
-                                if (isListeningToSpeech) {
-                                    speechHelper?.stopListening()
-                                    isListeningToSpeech = false
-                                } else {
-                                    speechHelper?.startListening(continuous = false)
-                                    isListeningToSpeech = true
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isListeningToSpeech) Icons.Default.Mic else Icons.Default.MicOff,
-                            contentDescription = "Toggle Speech",
-                            tint = if (isListeningToSpeech) DarkBackground else CyanPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(6.dp))
-
-                    // Send Button
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (chatInputText.isNotBlank() && !isExecuting) CyanPrimary else DarkSurfaceHighlight
-                            )
-                            .clickable(enabled = chatInputText.isNotBlank() && !isExecuting) {
-                                val textToSend = chatInputText.trim()
-                                chatInputText = ""
-                                keyboardController?.hide()
-                                onExecuteCommand(textToSend)
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Send Chat",
-                            tint = if (chatInputText.isNotBlank() && !isExecuting) DarkBackground else TextMuted,
-                            modifier = Modifier.size(18.dp)
-                        )
+                            // Plus / Tools button
+                            IconButton(
+                                onClick = {
+                                    val quickQuery = "Provide current screen summary and available interactive buttons"
+                                    onExecuteCommand(quickQuery)
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "More Tools",
+                                    tint = Color(0xFF64748B),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
+
+        // 4. CHAT HISTORY SIDEBAR DRAWER
+        ChatHistorySidebar(
+            isOpen = isHistoryOpen,
+            messages = chatMessages,
+            onClose = { isHistoryOpen = false },
+            onSelectMessage = { selectedMsg ->
+                isHistoryOpen = false
+                if (selectedMsg.isUser) {
+                    onExecuteCommand(selectedMsg.text)
+                }
+            },
+            onDeleteMessage = { id ->
+                AutonomousApp.coreEngine.deleteChatMessage(id)
+            },
+            onClearAll = {
+                AutonomousApp.coreEngine.clearChatHistory()
+                isHistoryOpen = false
+            }
+        )
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun HudChatBubble(message: HudChatMessage) {
-    val isUser = message.isUser
-    val timeFormatted = remember(message.timestamp) {
-        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp))
-    }
+fun EllaAssistantMessageCard(
+    message: HudChatMessage,
+    isSpeaking: Boolean,
+    onToggleSpeak: () -> Unit,
+    onCopy: () -> Unit,
+    onExecutePrompt: (String) -> Unit
+) {
+    var isThoughtOpen by remember { mutableStateOf(false) }
+    var feedback by remember { mutableStateOf<Boolean?>(null) }
+    var copied by remember { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(24.dp)),
+        color = Color.White.copy(alpha = 0.94f),
+        shadowElevation = 12.dp
     ) {
-        Row(
-            modifier = Modifier.widthIn(max = 310.dp),
-            horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
-            verticalAlignment = Alignment.Top
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
         ) {
-            if (!isUser) {
-                Box(
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clip(CircleShape)
-                        .background(CyanPrimary),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.SmartToy,
-                        contentDescription = null,
-                        tint = DarkBackground,
-                        modifier = Modifier.size(12.dp)
+            // Main AI Response Text
+            Text(
+                text = message.text,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Normal
+                ),
+                color = Color(0xFF1E293B)
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Subtitle Note (AI reference only / actions)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Generated by AI, for reference only",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        color = Color(0xFF94A3B8)
                     )
+                )
+
+                // Tool Action Icons (Speaker, Copy, Thumbs Up / Down)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // Speaker TTS Button (Waveform / Speaker)
+                    IconButton(
+                        onClick = onToggleSpeak,
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isSpeaking) Icons.Default.GraphicEq else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = "Read Aloud",
+                            tint = if (isSpeaking) EllaGradient1 else Color(0xFF64748B),
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    // Copy Button
+                    IconButton(
+                        onClick = {
+                            copied = true
+                            onCopy()
+                        },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                            contentDescription = "Copy Text",
+                            tint = if (copied) EmeraldSuccess else Color(0xFF64748B),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
-                Spacer(modifier = Modifier.width(6.dp))
             }
 
-            Box(
-                modifier = Modifier
-                    .clip(
-                        RoundedCornerShape(
-                            topStart = 14.dp,
-                            topEnd = 14.dp,
-                            bottomStart = if (isUser) 14.dp else 2.dp,
-                            bottomEnd = if (isUser) 2.dp else 14.dp
-                        )
-                    )
-                    .background(if (isUser) DarkSurfaceHighlight else DarkSurfaceVariant)
-                    .border(
-                        1.dp,
-                        if (isUser) CyanPrimary.copy(alpha = 0.5f) else DarkBorder,
-                        RoundedCornerShape(
-                            topStart = 14.dp,
-                            topEnd = 14.dp,
-                            bottomStart = if (isUser) 14.dp else 2.dp,
-                            bottomEnd = if (isUser) 2.dp else 14.dp
-                        )
-                    )
-                    .padding(horizontal = 10.dp, vertical = 7.dp)
+            // Thumbs Up / Down Feedback Row
+            Row(
+                modifier = Modifier.padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text(
-                        text = message.text,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontSize = 12.sp,
-                            lineHeight = 16.sp
-                        ),
-                        color = TextPrimary
+                IconButton(
+                    onClick = { feedback = true },
+                    modifier = Modifier.size(24.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ThumbUp,
+                        contentDescription = "Helpful",
+                        tint = if (feedback == true) EllaGradient1 else Color(0xFF94A3B8),
+                        modifier = Modifier.size(14.dp)
                     )
+                }
 
-                    // Executed action badges
-                    if (message.actionsExecuted.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                Spacer(modifier = Modifier.width(2.dp))
+
+                IconButton(
+                    onClick = { feedback = false },
+                    modifier = Modifier.size(24.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ThumbDown,
+                        contentDescription = "Not Helpful",
+                        tint = if (feedback == false) RoseDanger else Color(0xFF94A3B8),
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+
+            // Thought Accordion (BTS Reasoning)
+            if (!message.thought.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFF1F5F9))
+                        .border(0.8.dp, Color(0xFFE2E8F0), RoundedCornerShape(12.dp))
+                        .clickable { isThoughtOpen = !isThoughtOpen }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            message.actionsExecuted.forEach { action ->
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(EmeraldSuccess.copy(alpha = 0.18f))
-                                        .border(0.5.dp, EmeraldSuccess.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
-                                        .padding(horizontal = 5.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = "⚡ $action",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                                        color = EmeraldSuccess
-                                    )
-                                }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Psychology,
+                                    contentDescription = null,
+                                    tint = EllaGradient1,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Thought Process",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = Color(0xFF475569)
+                                )
                             }
+                            Icon(
+                                imageVector = if (isThoughtOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = Color(0xFF475569),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+
+                        if (isThoughtOpen) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = message.thought,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    fontFamily = FontFamily.Monospace
+                                ),
+                                color = Color(0xFF334155)
+                            )
                         }
                     }
+                }
+            }
 
-                    // On-Screen detected modal & action buttons
-                    if (message.detectedButtons.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(6.dp))
+            // Executed Autonomous Actions Badges
+            if (message.actionsExecuted.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    message.actionsExecuted.forEach { action ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFFDCFCE7))
+                                .border(0.5.dp, Color(0xFF86EFAC), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "⚡ $action",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = Color(0xFF166534)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Detected On-Screen Buttons from third-party apps
+            if (message.detectedButtons.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Tap on-screen button to trigger:",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = EllaGradient1
+                    )
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    message.detectedButtons.forEach { btn ->
+                        val isAffirmative = listOf("accept", "agree", "allow", "continue", "yes", "ok", "got it", "confirm")
+                            .any { btn.label.contains(it, ignoreCase = true) }
+                        val isNegative = listOf("reject", "deny", "cancel", "don't allow", "no", "dismiss", "close")
+                            .any { btn.label.contains(it, ignoreCase = true) }
+
+                        val bg = when {
+                            isAffirmative -> Color(0xFFDCFCE7)
+                            isNegative -> Color(0xFFFFE4E6)
+                            else -> Color(0xFFEEF2FF)
+                        }
+                        val txtColor = when {
+                            isAffirmative -> Color(0xFF166534)
+                            isNegative -> Color(0xFF9F1239)
+                            else -> Color(0xFF3730A3)
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(bg)
+                                .clickable {
+                                    CoroutineScope(Dispatchers.IO).launch {
+                                        AutonomousApp.coreEngine.confirmAndClickDetectedButton(btn)
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = btn.label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp
+                                ),
+                                color = txtColor
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Suggested follow-up prompt chips (matching Tecno Ella screenshot)
+            Spacer(modifier = Modifier.height(10.dp))
+            val followUps = listOf(
+                "Can you help me with a task?",
+                "I need help with something",
+                "Actually I have a question for you"
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                followUps.forEach { chipText ->
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFFF1F5F9))
+                            .border(0.8.dp, Color(0xFFE2E8F0), RoundedCornerShape(16.dp))
+                            .clickable { onExecutePrompt(chipText) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
                         Text(
-                            text = "Detected On-Screen Buttons (Tap to trigger):",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = CyanPrimary
+                            text = chipText,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 11.sp,
+                                color = Color(0xFF475569)
                             )
                         )
-                        Spacer(modifier = Modifier.height(3.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            message.detectedButtons.forEach { btn ->
-                                val isAffirmative = listOf("accept", "agree", "allow", "continue", "yes", "ok", "got it", "confirm")
-                                    .any { btn.label.contains(it, ignoreCase = true) }
-                                val isNegative = listOf("reject", "deny", "cancel", "don't allow", "no", "dismiss", "close")
-                                    .any { btn.label.contains(it, ignoreCase = true) }
-
-                                val chipBg = when {
-                                    isAffirmative -> EmeraldSuccess.copy(alpha = 0.25f)
-                                    isNegative -> RoseDanger.copy(alpha = 0.25f)
-                                    else -> CyanPrimary.copy(alpha = 0.2f)
-                                }
-                                val chipBorder = when {
-                                    isAffirmative -> EmeraldSuccess.copy(alpha = 0.6f)
-                                    isNegative -> RoseDanger.copy(alpha = 0.6f)
-                                    else -> CyanPrimary.copy(alpha = 0.5f)
-                                }
-                                val chipTextColor = when {
-                                    isAffirmative -> EmeraldSuccess
-                                    isNegative -> RoseDanger
-                                    else -> CyanPrimary
-                                }
-
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(chipBg)
-                                        .border(0.5.dp, chipBorder, RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                                                AutonomousApp.coreEngine.confirmAndClickDetectedButton(btn)
-                                            }
-                                        }
-                                        .padding(horizontal = 6.dp, vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        text = btn.label,
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = chipTextColor
-                                        )
-                                    )
-                                }
-                            }
-                        }
                     }
-
-                    // Search grounding sources
-                    if (message.searchSources.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Sources: ${message.searchSources.take(2).joinToString(", ")}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                            color = CyanPrimary
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = timeFormatted,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                        color = TextMuted,
-                        modifier = Modifier.align(Alignment.End)
-                    )
                 }
             }
         }

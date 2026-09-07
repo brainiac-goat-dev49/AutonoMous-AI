@@ -40,8 +40,10 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.HearingDisabled
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
@@ -54,6 +56,8 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.VerticalAlignBottom
 import androidx.compose.material.icons.filled.Videocam
@@ -95,9 +99,11 @@ import com.example.AutonomousApp
 import com.example.data.AutonomousLog
 import com.example.data.HudChatMessage
 import com.example.ui.MainViewModel
+import com.example.ui.components.ChatHistorySidebar
 import com.example.ui.components.CoreOrbVisualizer
 import com.example.ui.components.SoundWaveVisualizer
 import com.example.ui.components.TelemetryCard
+import com.example.ui.components.VoiceSynthesizerDots
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanGlow
 import com.example.ui.theme.CyanPrimary
@@ -142,10 +148,22 @@ fun DashboardScreen(
 
     var textInput by remember { mutableStateOf("") }
     var copiedToClipboard by remember { mutableStateOf(false) }
+    var isHistoryOpen by remember { mutableStateOf(false) }
 
     val activeSchedulesCount = allTasks.count { it.isEnabled }
     val scrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
+
+    val gradientBorder = remember {
+        Brush.horizontalGradient(
+            listOf(
+                com.example.ui.theme.EllaGradient1,
+                com.example.ui.theme.EllaGradient2,
+                com.example.ui.theme.EllaGradient3,
+                com.example.ui.theme.EllaGradient4
+            )
+        )
+    }
 
     // Smooth auto-scroll to bottom when new messages arrive or execution runs
     LaunchedEffect(chatMessages.size, isExecuting, liveThinkingStream) {
@@ -208,39 +226,60 @@ fun DashboardScreen(
                 )
             }
 
-            // Status Pill
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(if (isAutonomousLoopRunning) PurpleAccent.copy(alpha = 0.2f) else DarkSurfaceHighlight)
-                    .border(
-                        1.dp,
-                        if (isAutonomousLoopRunning) PurpleAccent else DarkBorder,
-                        RoundedCornerShape(20.dp)
+            // Top Actions (Chat History + Status Pill)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = { isHistoryOpen = true },
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(DarkSurfaceHighlight)
+                        .border(1.dp, DarkBorder, CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.History,
+                        contentDescription = "Chat History",
+                        tint = com.example.ui.theme.EllaGradient1,
+                        modifier = Modifier.size(18.dp)
                     )
-                    .clickable { viewModel.startOverlayHud(context) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (isAutonomousLoopRunning) PurpleAccent
-                                else if (isRecording) RoseDanger
-                                else EmeraldSuccess
-                            )
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isAutonomousLoopRunning) "Thinking" else if (isRecording) "Rec ${recordingDuration}s" else "Ready",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 11.sp
-                        ),
-                        color = TextPrimary
-                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                // Status Pill
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(if (isAutonomousLoopRunning) PurpleAccent.copy(alpha = 0.2f) else DarkSurfaceHighlight)
+                        .border(
+                            1.dp,
+                            if (isAutonomousLoopRunning) PurpleAccent else DarkBorder,
+                            RoundedCornerShape(20.dp)
+                        )
+                        .clickable { viewModel.startOverlayHud(context) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isAutonomousLoopRunning) PurpleAccent
+                                    else if (isRecording) RoseDanger
+                                    else EmeraldSuccess
+                                )
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isAutonomousLoopRunning) "Thinking" else if (isRecording) "Rec ${recordingDuration}s" else "Ready",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.sp
+                            ),
+                            color = TextPrimary
+                        )
+                    }
                 }
             }
         }
@@ -444,56 +483,157 @@ fun DashboardScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
-        // 6. LOVELY TEXT DIRECTIVE INPUT BAR
-        OutlinedTextField(
-            value = textInput,
-            onValueChange = { textInput = it },
-            placeholder = {
-                Text(
-                    "Give me any task (e.g. message Sarah on WhatsApp)...",
-                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, color = TextMuted)
-                )
-            },
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
-            singleLine = true,
-            trailingIcon = {
-                IconButton(
-                    onClick = {
-                        if (textInput.isNotBlank()) {
-                            viewModel.executeDirective(textInput, AutonomousLog.SOURCE_DIRECT)
-                            textInput = ""
+        // Horizontal Scrolling Suggestions Bar
+        val quickSuggestions = listOf(
+            "Champions Final: FREE 100MB 🔥",
+            "GTA 6 Changes Gun Mechanics for Realism! 🎮",
+            "Pause current playing music 🎵",
+            "Resume music playback ▶️",
+            "Battery & RAM Diagnostic ⚡",
+            "Search YouTube for Relax Lofi 🎧",
+            "Toggle device flashlight 💡",
+            "Scroll to bottom of active screen 📜"
+        )
+
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(quickSuggestions) { suggestion ->
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(DarkSurfaceVariant)
+                        .border(1.dp, DarkBorder, RoundedCornerShape(20.dp))
+                        .clickable {
+                            val cmd = when {
+                                suggestion.contains("Pause") -> "Pause the current playing music"
+                                suggestion.contains("Resume") -> "Resume music playback"
+                                suggestion.contains("Diagnostic") -> "Check battery percentage, RAM, and diagnostic"
+                                suggestion.contains("YouTube") -> "Search YouTube for relax lofi chill beats"
+                                suggestion.contains("flashlight") -> "Toggle device flashlight"
+                                suggestion.contains("Scroll") -> "Scroll to bottom of active screen"
+                                suggestion.contains("Champions") -> "Search latest news on Champions Final 100MB"
+                                suggestion.contains("GTA 6") -> "Search news about GTA 6 gun mechanics realism"
+                                else -> suggestion
+                            }
+                            viewModel.executeDirective(cmd, AutonomousLog.SOURCE_DIRECT)
                         }
-                    },
-                    enabled = textInput.isNotBlank() && !isExecuting
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
-                    Box(
+                    Text(
+                        text = suggestion,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        color = TextPrimary
+                    )
+                }
+            }
+        }
+
+        // 6. ELLA CAPSULE INPUT BAR WITH GLOWING MULTI-COLOR GRADIENT BORDER
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(30.dp))
+                .border(1.8.dp, gradientBorder, RoundedCornerShape(30.dp)),
+            color = DarkSurface,
+            shadowElevation = 8.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Voice Synthesizer Animated Dots when listening & text is empty
+                if (isVoiceListening && textInput.isBlank()) {
+                    VoiceSynthesizerDots(
+                        isListening = true,
                         modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(if (textInput.isNotBlank()) CyanPrimary else DarkSurfaceHighlight),
-                        contentAlignment = Alignment.Center
+                            .weight(1f)
+                            .padding(vertical = 12.dp)
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = textInput,
+                        onValueChange = { textInput = it },
+                        modifier = Modifier.weight(1f),
+                        placeholder = {
+                            Text(
+                                text = if (isVoiceListening) "Listening to voice..." else "Feel free to ask me any questions...",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, color = TextMuted)
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = TextPrimary,
+                            fontSize = 13.sp
+                        ),
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color.Transparent,
+                            unfocusedBorderColor = Color.Transparent,
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent,
+                            cursorColor = CyanPrimary
+                        )
+                    )
+                }
+
+                // Dynamic Right Icon: Mic when empty -> Send Plane when typing
+                if (textInput.isNotBlank()) {
+                    IconButton(
+                        onClick = {
+                            if (textInput.isNotBlank() && !isExecuting) {
+                                val toSend = textInput.trim()
+                                textInput = ""
+                                viewModel.executeDirective(toSend, AutonomousLog.SOURCE_DIRECT)
+                            }
+                        },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(CyanPrimary),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send",
+                                tint = DarkBackground,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                    }
+                } else {
+                    IconButton(
+                        onClick = {
+                            if (isVoiceListening) {
+                                viewModel.stopVoiceInput()
+                            } else {
+                                viewModel.startVoiceInput()
+                            }
+                        },
+                        modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Send",
-                            tint = if (textInput.isNotBlank()) DarkBackground else TextMuted,
-                            modifier = Modifier.size(18.dp)
+                            imageVector = if (isVoiceListening) Icons.Default.GraphicEq else Icons.Default.Mic,
+                            contentDescription = "Voice Input",
+                            tint = if (isVoiceListening) com.example.ui.theme.EllaGradient4 else TextSecondary,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
-            },
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = CyanPrimary,
-                unfocusedBorderColor = DarkBorder,
-                focusedTextColor = TextPrimary,
-                unfocusedTextColor = TextPrimary,
-                focusedContainerColor = DarkSurface,
-                unfocusedContainerColor = DarkSurface
-            )
-        )
+            }
+        }
 
         Spacer(modifier = Modifier.height(18.dp))
 
@@ -1067,5 +1207,25 @@ fun DashboardScreen(
                 }
             }
         }
+
+        // Chat History Slide-in Sidebar Drawer
+        ChatHistorySidebar(
+            isOpen = isHistoryOpen,
+            messages = chatMessages,
+            onClose = { isHistoryOpen = false },
+            onSelectMessage = { msg ->
+                isHistoryOpen = false
+                if (msg.isUser) {
+                    viewModel.executeDirective(msg.text, AutonomousLog.SOURCE_DIRECT)
+                }
+            },
+            onDeleteMessage = { id ->
+                viewModel.deleteChatMessage(id)
+            },
+            onClearAll = {
+                viewModel.clearChatHistory()
+                isHistoryOpen = false
+            }
+        )
     }
 }

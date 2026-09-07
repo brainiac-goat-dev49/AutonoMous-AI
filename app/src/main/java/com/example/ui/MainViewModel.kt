@@ -341,6 +341,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coreEngine.clearChatHistory()
     }
 
+    fun deleteChatMessage(id: String) {
+        coreEngine.deleteChatMessage(id)
+    }
+
     fun confirmScreenButtonAction(button: DetectedButtonAction) {
         viewModelScope.launch(Dispatchers.IO) {
             coreEngine.confirmAndClickDetectedButton(button)
