@@ -255,6 +255,8 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
 
         if (isOverlayAttached) return
 
+        AutonomousBackgroundService.pauseMicForOverlay(this)
+
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -262,13 +264,16 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        // Full Screen Transparent Overlay - starts NOT_FOCUSABLE so background apps retain input/focus!
+        // Full Screen Transparent Overlay - supports locked screen and turns screen on!
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             layoutType,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
                     WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -320,6 +325,7 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
             isOverlayAttached = false
             overlayView = null
         }
+        AutonomousBackgroundService.resumeMicFromOverlay(this)
         stopSelf()
     }
 

@@ -246,6 +246,9 @@ class GeminiService {
                     - SYSTEM_SETTINGS (settingType: "wifi"|"bluetooth"|"display"|"sound"|"apps"|"battery"|"date"|"accessibility"|"general")
                     - SET_TIMER (minutes: int, label: string)
                     - NOTE (content: string)
+                    - COPY_TEXT (text: string)
+                    - PASTE_TEXT (target: string?)
+                    - WAIT (millis: int)
                     - CLEAR_CLIPBOARD
                 """.trimIndent())
             }
@@ -321,7 +324,8 @@ class GeminiService {
     ): AutonomousAIResult? {
         try {
             val rootJson = JSONObject()
-            rootJson.put("model", model)
+            val targetModel = if (model.isBlank() || model.contains("gemini")) "gpt-4o-mini" else model
+            rootJson.put("model", targetModel)
             rootJson.put("temperature", 0.4)
 
             val messages = JSONArray()
@@ -349,10 +353,28 @@ class GeminiService {
                 """.trimIndent())
             })
 
-            // User message
+            // User message with vision image support if provided
+            val userContent = if (bitmap != null) {
+                val base64Data = bitmapToBase64(bitmap)
+                if (base64Data.isNotBlank()) {
+                    val parts = JSONArray()
+                    parts.put(JSONObject().apply {
+                        put("type", "text")
+                        put("text", prompt)
+                    })
+                    parts.put(JSONObject().apply {
+                        put("type", "image_url")
+                        put("image_url", JSONObject().apply {
+                            put("url", "data:image/jpeg;base64,$base64Data")
+                        })
+                    })
+                    parts
+                } else prompt
+            } else prompt
+
             messages.put(JSONObject().apply {
                 put("role", "user")
-                put("content", prompt)
+                put("content", userContent)
             })
 
             rootJson.put("messages", messages)
@@ -377,6 +399,8 @@ class GeminiService {
                 val text = msg?.optString("content", "") ?: ""
 
                 return parseRawAiTextResponse(text, prompt, responseBody)
+            } else {
+                Log.w(tag, "OpenAI API returned code ${response.code}: ${responseBody.take(200)}")
             }
         } catch (e: Exception) {
             Log.w(tag, "OpenAI API invocation error: ${e.message}")
