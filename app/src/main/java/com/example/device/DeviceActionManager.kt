@@ -898,51 +898,82 @@ class DeviceActionManager(private val context: Context) {
     }
 
     fun getTelemetry(): DeviceTelemetry {
-        // Battery
-        val batteryIntent = context.registerReceiver(
-            null,
-            IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        )
-        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        val batteryPct = if (level >= 0 && scale > 0) (level * 100 / scale) else 75
-        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                status == BatteryManager.BATTERY_STATUS_FULL
-
-        // Memory (RAM)
-        val actManager = context.getSystemService(ActivityManager::class.java)
-        val memoryInfo = ActivityManager.MemoryInfo()
-        actManager?.getMemoryInfo(memoryInfo)
-        val totalRamMb = (memoryInfo.totalMem / (1024 * 1024))
-        val availRamMb = (memoryInfo.availMem / (1024 * 1024))
-        val usedRamMb = totalRamMb - availRamMb
-
-        // Storage
-        val stat = StatFs(Environment.getDataDirectory().path)
-        val blockSize = stat.blockSizeLong
-        val totalBlocks = stat.blockCountLong
-        val availBlocks = stat.availableBlocksLong
-        val totalStorageGb = (totalBlocks * blockSize) / (1024.0 * 1024.0 * 1024.0)
-        val freeStorageGb = (availBlocks * blockSize) / (1024.0 * 1024.0 * 1024.0)
-
-        // Network
-        val connManager = context.getSystemService(ConnectivityManager::class.java)
-        val activeNetwork = connManager?.activeNetwork
-        val caps = connManager?.getNetworkCapabilities(activeNetwork)
-        val isConnected = caps != null && (
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                )
-        val netType = when {
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi 5G/6"
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Cellular LTE/5G"
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "Ethernet"
-            isConnected -> "Connected"
-            else -> "Offline"
+        var batteryPct = 75
+        var isCharging = false
+        try {
+            val batteryIntent = context.registerReceiver(
+                null,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            )
+            val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            if (level >= 0 && scale > 0) {
+                batteryPct = level * 100 / scale
+            }
+            val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+        } catch (e: Exception) {
+            Log.w(tag, "Battery intent check failed: ${e.message}")
         }
 
-        val formattedTime = SimpleDateFormat("EEEE, MMM d, h:mm a", Locale.getDefault()).format(Date())
+        // Memory (RAM)
+        var totalRamMb = 4096L
+        var usedRamMb = 2048L
+        try {
+            val actManager = context.getSystemService(ActivityManager::class.java)
+            val memoryInfo = ActivityManager.MemoryInfo()
+            actManager?.getMemoryInfo(memoryInfo)
+            if (memoryInfo.totalMem > 0) {
+                totalRamMb = memoryInfo.totalMem / (1024 * 1024)
+                val availRamMb = memoryInfo.availMem / (1024 * 1024)
+                usedRamMb = (totalRamMb - availRamMb).coerceAtLeast(0L)
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "RAM telemetry check failed: ${e.message}")
+        }
+
+        // Storage
+        var totalStorageGb = 64.0
+        var freeStorageGb = 32.0
+        try {
+            val stat = StatFs(Environment.getDataDirectory().path)
+            val blockSize = stat.blockSizeLong
+            val totalBlocks = stat.blockCountLong
+            val availBlocks = stat.availableBlocksLong
+            totalStorageGb = (totalBlocks * blockSize) / (1024.0 * 1024.0 * 1024.0)
+            freeStorageGb = (availBlocks * blockSize) / (1024.0 * 1024.0 * 1024.0)
+        } catch (e: Exception) {
+            Log.w(tag, "Storage telemetry check failed: ${e.message}")
+        }
+
+        // Network
+        var isConnected = false
+        var netType = "Offline"
+        try {
+            val connManager = context.getSystemService(ConnectivityManager::class.java)
+            val activeNetwork = connManager?.activeNetwork
+            val caps = connManager?.getNetworkCapabilities(activeNetwork)
+            isConnected = caps != null && (
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    )
+            netType = when {
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi 5G/6"
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Cellular LTE/5G"
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "Ethernet"
+                isConnected -> "Connected"
+                else -> "Offline"
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "Network telemetry check failed: ${e.message}")
+        }
+
+        val formattedTime = try {
+            SimpleDateFormat("EEEE, MMM d, h:mm a", Locale.getDefault()).format(Date())
+        } catch (e: Exception) {
+            ""
+        }
 
         return DeviceTelemetry(
             batteryPercent = batteryPct,
