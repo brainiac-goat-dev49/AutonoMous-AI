@@ -78,6 +78,15 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        // Safely start background service when activity becomes foreground
+        try {
+            if (AutonomousApp.preferencesManager.isBackgroundServiceEnabled) {
+                com.example.service.AutonomousBackgroundService.startService(this)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("MainActivity", "Background service auto-start deferred: ${e.message}")
+        }
+
         setContent {
             MyApplicationTheme {
                 // Request critical runtime permissions for microphone, notifications, and camera
