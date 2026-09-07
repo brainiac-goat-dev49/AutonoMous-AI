@@ -15,6 +15,7 @@ import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.example.data.DetectedButtonAction
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -71,7 +72,7 @@ class AutonomousAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString()
-        if (!pkg.isNullOrBlank()) {
+        if (!pkg.isNullOrBlank() && pkg != packageName) {
             _currentActivePackage.value = pkg
         }
     }
@@ -128,8 +129,39 @@ class AutonomousAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun getApplicationRootNode(): AccessibilityNodeInfo? {
+        try {
+            val windowList = windows
+            if (!windowList.isNullOrEmpty()) {
+                // Priority 1: Window belonging to external application (e.g. YouTube, WhatsApp, Chrome)
+                val externalAppWindow = windowList.firstOrNull {
+                    it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    it.root != null &&
+                    it.root?.packageName != packageName
+                } ?: windowList.firstOrNull {
+                    it.root != null && it.root?.packageName != packageName
+                }
+
+                if (externalAppWindow?.root != null) {
+                    return externalAppWindow.root
+                }
+
+                // Priority 2: Any application window
+                val anyAppWindow = windowList.firstOrNull {
+                    it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.root != null
+                }
+                if (anyAppWindow?.root != null) {
+                    return anyAppWindow.root
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error getting application window: ${e.message}")
+        }
+        return rootInActiveWindow
+    }
+
     fun getScreenSummary(): String {
-        val rootNode = rootInActiveWindow ?: return "Active Screen: Empty / Protected window"
+        val rootNode = getApplicationRootNode() ?: return "Active Screen: Empty / Protected window"
         val nodes = mutableListOf<ScreenElementNode>()
         traverseNodes(rootNode, nodes)
 
@@ -170,7 +202,7 @@ class AutonomousAccessibilityService : AccessibilityService() {
     }
 
     fun getInteractiveScreenButtons(): List<DetectedButtonAction> {
-        val rootNode = rootInActiveWindow ?: return emptyList()
+        val rootNode = getApplicationRootNode() ?: return emptyList()
         val nodes = mutableListOf<ScreenElementNode>()
         traverseNodes(rootNode, nodes)
 
@@ -206,7 +238,13 @@ class AutonomousAccessibilityService : AccessibilityService() {
     }
 
     fun typeTextIntoInput(targetHintOrId: String?, textToType: String, submitAfter: Boolean = false): Boolean {
-        val root = rootInActiveWindow ?: return false
+        // Ensure HUD overlay yields touch and focus so background app receives it
+        AutonomousOverlayService.getInstance()?.setOverlayPassthrough(true)
+
+        val root = getApplicationRootNode() ?: run {
+            AutonomousOverlayService.getInstance()?.setOverlayPassthrough(false)
+            return false
+        }
 
         // 1. Check currently focused node first if no specific target is requested
         var targetNode: AccessibilityNodeInfo? = null
@@ -243,14 +281,19 @@ class AutonomousAccessibilityService : AccessibilityService() {
                     ?: findClickableNode(root, "go")?.let { performClickOnNodeOrParent(it) }
             }
 
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                AutonomousOverlayService.getInstance()?.setOverlayPassthrough(false)
+            }, 350)
+
             return true
         }
 
+        AutonomousOverlayService.getInstance()?.setOverlayPassthrough(false)
         return false
     }
 
     fun focusInput(targetHintOrId: String? = null): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = getApplicationRootNode() ?: return false
         val node = if (!targetHintOrId.isNullOrBlank()) {
             findEditableNode(root, targetHintOrId) ?: findFirstEditableNode(root)
         } else {
@@ -265,7 +308,7 @@ class AutonomousAccessibilityService : AccessibilityService() {
     }
 
     fun submitOrSend(): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = getApplicationRootNode() ?: return false
         val sendNode = findClickableNode(root, "send")
             ?: findClickableNode(root, "search")
             ?: findClickableNode(root, "submit")
@@ -278,7 +321,7 @@ class AutonomousAccessibilityService : AccessibilityService() {
     }
 
     fun clickMediaButtonOnScreen(mediaCommand: String): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = getApplicationRootNode() ?: return false
         val targets = when (mediaCommand.lowercase()) {
             "pause" -> listOf("pause", "pause button", "stop", "pause music", "pause playback")
             "play", "resume" -> listOf("play", "play button", "resume", "play music", "resume playback")
@@ -300,11 +343,34 @@ class AutonomousAccessibilityService : AccessibilityService() {
     }
 
     fun clickElement(targetTextOrIdOrDesc: String): Boolean {
-        val root = rootInActiveWindow ?: return false
+        // Yield overlay touch/focus so physical gestures and clicks reach background app directly
+        AutonomousOverlayService.getInstance()?.setOverlayPassthrough(true)
+
+        val root = getApplicationRootNode() ?: rootInActiveWindow ?: run {
+            AutonomousOverlayService.getInstance()?.setOverlayPassthrough(false)
+            return false
+        }
+
         val node = findClickableNode(root, targetTextOrIdOrDesc)
         if (node != null) {
-            return performClickOnNodeOrParent(node)
+            val nodeSuccess = performClickOnNodeOrParent(node)
+
+            // Touch gesture fallback on element center coordinates
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            var gestureSuccess = false
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                gestureSuccess = clickCoordinates(bounds.centerX().toFloat(), bounds.centerY().toFloat())
+            }
+
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                AutonomousOverlayService.getInstance()?.setOverlayPassthrough(false)
+            }, 350)
+
+            return nodeSuccess || gestureSuccess
         }
+
+        AutonomousOverlayService.getInstance()?.setOverlayPassthrough(false)
         return false
     }
 
@@ -506,10 +572,27 @@ class AutonomousAccessibilityService : AccessibilityService() {
         val desc = node.contentDescription?.toString() ?: ""
         val viewId = node.viewIdResourceName ?: ""
 
-        if (text.contains(target, ignoreCase = true) ||
-            desc.contains(target, ignoreCase = true) ||
-            viewId.contains(target, ignoreCase = true)
-        ) {
+        val cleanTarget = target.trim()
+        val targets = mutableListOf(cleanTarget)
+        if (cleanTarget.equals("shorts", ignoreCase = true) || cleanTarget.equals("short", ignoreCase = true)) {
+            targets.addAll(listOf("shorts", "shorts tab", "shorts_tab", "tab_shorts", "shorts button", "shorts,"))
+        } else if (cleanTarget.equals("downloads", ignoreCase = true) || cleanTarget.equals("download", ignoreCase = true)) {
+            targets.addAll(listOf("downloads", "download", "offline", "downloads_tab", "library", "you"))
+        } else if (cleanTarget.equals("subscriptions", ignoreCase = true) || cleanTarget.equals("subscription", ignoreCase = true)) {
+            targets.addAll(listOf("subscriptions", "subscriptions_tab", "subscriptions,"))
+        } else if (cleanTarget.equals("library", ignoreCase = true)) {
+            targets.addAll(listOf("library", "library_tab", "you"))
+        } else if (cleanTarget.equals("home", ignoreCase = true)) {
+            targets.addAll(listOf("home", "home_tab", "tab_home"))
+        }
+
+        val matches = targets.any { t ->
+            text.contains(t, ignoreCase = true) ||
+            desc.contains(t, ignoreCase = true) ||
+            viewId.contains(t, ignoreCase = true)
+        }
+
+        if (matches) {
             return node
         }
 

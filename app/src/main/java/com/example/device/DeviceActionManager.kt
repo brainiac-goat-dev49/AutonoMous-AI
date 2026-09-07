@@ -136,8 +136,29 @@ class DeviceActionManager(private val context: Context) {
     }
 
     // MEDIA PLAYBACK CONTROLS
+    fun isMusicPlaying(): Boolean {
+        return try {
+            if (audioManager?.isMusicActive == true) return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioManager != null) {
+                val configs = audioManager.activePlaybackConfigurations
+                val isAnyMedia = configs.any {
+                    it.audioAttributes?.usage == android.media.AudioAttributes.USAGE_MEDIA ||
+                    it.audioAttributes?.usage == android.media.AudioAttributes.USAGE_GAME
+                }
+                if (isAnyMedia) return true
+            }
+            false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     fun pauseMedia(): String {
         return try {
+            val isPlaying = isMusicPlaying()
+            if (!isPlaying) {
+                return "No music or audio is currently playing on the device."
+            }
             val am = audioManager
             val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)
             val up = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)
@@ -157,6 +178,9 @@ class DeviceActionManager(private val context: Context) {
 
     fun playMedia(): String {
         return try {
+            if (isMusicPlaying()) {
+                return "Music is already playing on the device."
+            }
             val am = audioManager
             val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)
             val up = KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)

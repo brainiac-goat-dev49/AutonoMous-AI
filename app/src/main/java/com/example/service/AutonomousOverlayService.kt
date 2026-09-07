@@ -9,6 +9,7 @@ import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
+import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Toast
@@ -33,8 +34,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -95,9 +98,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
@@ -122,6 +127,7 @@ import com.example.AutonomousApp
 import com.example.data.AutonomousLog
 import com.example.data.HudChatMessage
 import com.example.device.SpeechRecognitionHelper
+import com.example.ui.components.ChatHistoryContent
 import com.example.ui.components.ChatHistorySidebar
 import com.example.ui.components.VoiceSynthesizerDots
 import com.example.ui.theme.CyanPrimary
@@ -153,6 +159,23 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
     companion object {
         const val ACTION_SHOW_OVERLAY = "com.example.action.SHOW_OVERLAY"
         const val ACTION_HIDE_OVERLAY = "com.example.action.HIDE_OVERLAY"
+
+        private var instance: AutonomousOverlayService? = null
+        fun getInstance(): AutonomousOverlayService? = instance
+
+        fun showOverlay(context: Context) {
+            val intent = Intent(context, AutonomousOverlayService::class.java).apply {
+                action = ACTION_SHOW_OVERLAY
+            }
+            context.startService(intent)
+        }
+
+        fun hideOverlay(context: Context) {
+            val intent = Intent(context, AutonomousOverlayService::class.java).apply {
+                action = ACTION_HIDE_OVERLAY
+            }
+            context.startService(intent)
+        }
     }
 
     private var windowManager: WindowManager? = null
@@ -170,11 +193,50 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    }
+
+    fun setOverlayFocusable(focusable: Boolean) {
+        val view = overlayView ?: return
+        val wm = windowManager ?: return
+        val params = windowLayoutParams ?: return
+        val currentFocusable = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
+        if (currentFocusable == focusable) return
+        if (focusable) {
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        } else {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        }
+        try {
+            wm.updateViewLayout(view, params)
+        } catch (e: Exception) {
+            Log.w("AutonomousOverlay", "Error updating overlay focus: ${e.message}")
+        }
+    }
+
+    fun setOverlayPassthrough(passthrough: Boolean) {
+        val view = overlayView ?: return
+        val wm = windowManager ?: return
+        val params = windowLayoutParams ?: return
+        if (passthrough) {
+            params.flags = params.flags or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        } else {
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            // Remain NOT_FOCUSABLE by default so background apps retain touch/focus
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        }
+        try {
+            wm.updateViewLayout(view, params)
+        } catch (e: Exception) {
+            Log.w("AutonomousOverlay", "Error updating overlay passthrough: ${e.message}")
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -200,13 +262,13 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        // Full Screen Transparent Overlay
+        // Full Screen Transparent Overlay - starts NOT_FOCUSABLE so background apps retain input/focus!
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             layoutType,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -265,6 +327,7 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
 
     override fun onDestroy() {
         super.onDestroy()
+        if (instance == this) instance = null
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
@@ -347,416 +410,672 @@ fun AutonomousEllaOverlayContent(
         )
     }
 
+    val configuration = LocalConfiguration.current
+    val isTablet = configuration.screenWidthDp >= 600
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.45f))
     ) {
-        // Main Transparent Content Column
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            // 1. TOP BAR (Chat History Icon, Active App Context, Close Icon)
+        if (isTablet) {
+            // Tablet Layout: Side-by-side with permanent chat history on the left
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                modifier = Modifier.fillMaxSize()
             ) {
-                // Chat History Button
-                IconButton(
-                    onClick = { isHistoryOpen = true },
+                // Persistent Sidebar (320dp width, no close button needed)
+                Surface(
                     modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(DarkSurfaceVariant.copy(alpha = 0.8f))
-                        .border(1.dp, DarkBorder, CircleShape)
+                        .width(320.dp)
+                        .fillMaxHeight(),
+                    color = DarkBackground.copy(alpha = 0.95f),
+                    shadowElevation = 16.dp
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.History,
-                        contentDescription = "Chat History",
-                        tint = EllaGradient1,
-                        modifier = Modifier.size(20.dp)
+                    ChatHistoryContent(
+                        messages = chatMessages,
+                        onClose = null,
+                        onSelectMessage = { selectedMsg ->
+                            if (selectedMsg.isUser) {
+                                AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
+                                keyboardController?.hide()
+                                onExecuteCommand(selectedMsg.text)
+                            }
+                        },
+                        onDeleteMessage = { id ->
+                            AutonomousApp.coreEngine.deleteChatMessage(id)
+                        },
+                        onClearAll = {
+                            AutonomousApp.coreEngine.clearChatHistory()
+                        }
                     )
                 }
 
-                // Active App / Context Indicator Pill
-                Box(
+                // Right HUD Content Area
+                Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(DarkSurfaceVariant.copy(alpha = 0.85f))
-                        .border(1.dp, DarkBorder, RoundedCornerShape(16.dp))
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.Top
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    // TOP BAR (On tablet: no sidebar icon as it is always visible!)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        // Active App / Context Indicator Pill
                         Box(
                             modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (isExecuting || isSpeaking) EmeraldSuccess else CyanPrimary)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        val cleanPkg = activePackage.substringAfterLast(".").replaceFirstChar { it.uppercase() }
-                        Text(
-                            text = if (cleanPkg.isNotBlank() && cleanPkg != "Launcher") "App: $cleanPkg" else "Autonomous Ella",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp
-                            ),
-                            color = TextPrimary
-                        )
-                    }
-                }
-
-                // Close Button
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(DarkSurfaceVariant.copy(alpha = 0.8f))
-                        .border(1.dp, DarkBorder, CircleShape)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close Overlay",
-                        tint = TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // 2. CONVERSATION VIEW (Floating User Bubble + Ella Assistant Card)
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .heightIn(max = 420.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                // Show conversation stream
-                items(chatMessages.takeLast(6), key = { it.id }) { msg ->
-                    if (msg.isUser) {
-                        // User Prompt Bubble (Top right aligned pill with edit indicator)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(DarkSurfaceVariant.copy(alpha = 0.85f))
+                                .border(1.dp, DarkBorder, RoundedCornerShape(16.dp))
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .background(EllaBubbleUser)
-                                    .padding(horizontal = 14.dp, vertical = 8.dp)
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = msg.text,
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            fontWeight = FontWeight.Medium,
-                                            fontSize = 14.sp
-                                        ),
-                                        color = Color.White
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Icon(
-                                        imageVector = Icons.Default.Edit,
-                                        contentDescription = null,
-                                        tint = Color.White.copy(alpha = 0.7f),
-                                        modifier = Modifier.size(12.dp)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isExecuting || isSpeaking) EmeraldSuccess else CyanPrimary)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                val cleanPkg = activePackage.substringAfterLast(".").replaceFirstChar { it.uppercase() }
+                                Text(
+                                    text = if (cleanPkg.isNotBlank() && cleanPkg != "Launcher") "App: $cleanPkg" else "Autonomous Ella",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = TextPrimary
+                                )
+                            }
+                        }
+
+                        // Close Button
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(DarkSurfaceVariant.copy(alpha = 0.8f))
+                                .border(1.dp, DarkBorder, CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close Overlay",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // CONVERSATION VIEW (Starts from the top and expands down)
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        verticalArrangement = Arrangement.Top,
+                        contentPadding = PaddingValues(vertical = 4.dp)
+                    ) {
+                        items(chatMessages.takeLast(8), key = { it.id }) { msg ->
+                            if (msg.isUser) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(20.dp))
+                                            .background(EllaBubbleUser)
+                                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = msg.text,
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 14.sp
+                                                ),
+                                                color = Color.White
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Icon(
+                                                imageVector = Icons.Default.Edit,
+                                                contentDescription = null,
+                                                tint = Color.White.copy(alpha = 0.7f),
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                Box(modifier = Modifier.padding(vertical = 4.dp)) {
+                                    EllaAssistantMessageCard(
+                                        message = msg,
+                                        isSpeaking = isSpeaking,
+                                        onToggleSpeak = {
+                                            if (isSpeaking) {
+                                                AutonomousApp.ttsManager.stop()
+                                            } else {
+                                                AutonomousApp.ttsManager.speak(msg.text)
+                                            }
+                                        },
+                                        onCopy = {
+                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            val clip = ClipData.newPlainText("Assistant Response", msg.text)
+                                            clipboard.setPrimaryClip(clip)
+                                            AutonomousApp.deviceActionManager.vibrate(30)
+                                            Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                                        },
+                                        onExecutePrompt = onExecuteCommand
                                     )
                                 }
                             }
                         }
-                    } else {
-                        // Assistant Message Card (Translucent container matching Tecno Ella screenshot)
-                        EllaAssistantMessageCard(
-                            message = msg,
-                            isSpeaking = isSpeaking,
-                            onToggleSpeak = {
-                                if (isSpeaking) {
-                                    AutonomousApp.ttsManager.stop()
-                                } else {
-                                    AutonomousApp.ttsManager.speak(msg.text)
+
+                        if (isExecuting) {
+                            item {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(DarkSurfaceVariant.copy(alpha = 0.85f))
+                                        .border(1.dp, DarkBorder, RoundedCornerShape(16.dp))
+                                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = EllaGradient1
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = statusMessage.ifBlank { "Analyzing screen & executing autonomous actions..." },
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                        color = TextPrimary
+                                    )
                                 }
-                            },
-                            onCopy = {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val clip = ClipData.newPlainText("Assistant Response", msg.text)
-                                clipboard.setPrimaryClip(clip)
-                                AutonomousApp.deviceActionManager.vibrate(30)
-                                Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
-                            },
-                            onExecutePrompt = onExecuteCommand
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // BOTTOM INPUT SECTION
+                    OverlayBottomInputSection(
+                        chatInputText = chatInputText,
+                        onChatInputChange = { chatInputText = it },
+                        isListeningToSpeech = isListeningToSpeech,
+                        isExecuting = isExecuting,
+                        gradientBorder = gradientBorder,
+                        pulseGlow = pulseGlow,
+                        speechHelper = speechHelper,
+                        onSpeechToggle = { isListeningToSpeech = it },
+                        onExecuteCommand = onExecuteCommand,
+                        onClearInput = { chatInputText = "" }
+                    )
+                }
+            }
+        } else {
+            // Handset / Phone Layout: Full-width HUD with top-down conversation and slide drawer
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.Top
+            ) {
+                // 1. TOP BAR (Chat History Icon on Phone, Active App Context, Close Icon)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    // Chat History Button
+                    IconButton(
+                        onClick = { isHistoryOpen = true },
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(DarkSurfaceVariant.copy(alpha = 0.8f))
+                            .border(1.dp, DarkBorder, CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = "Chat History",
+                            tint = EllaGradient1,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                }
 
-                if (isExecuting) {
-                    item {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(DarkSurfaceVariant.copy(alpha = 0.85f))
-                                .border(1.dp, DarkBorder, RoundedCornerShape(16.dp))
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = EllaGradient1
+                    // Active App / Context Indicator Pill
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(DarkSurfaceVariant.copy(alpha = 0.85f))
+                            .border(1.dp, DarkBorder, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isExecuting || isSpeaking) EmeraldSuccess else CyanPrimary)
                             )
-                            Spacer(modifier = Modifier.width(10.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            val cleanPkg = activePackage.substringAfterLast(".").replaceFirstChar { it.uppercase() }
                             Text(
-                                text = statusMessage.ifBlank { "Analyzing screen & executing autonomous actions..." },
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                text = if (cleanPkg.isNotBlank() && cleanPkg != "Launcher") "App: $cleanPkg" else "Autonomous Ella",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp
+                                ),
                                 color = TextPrimary
                             )
                         }
                     }
+
+                    // Close Button
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(DarkSurfaceVariant.copy(alpha = 0.8f))
+                            .border(1.dp, DarkBorder, CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close Overlay",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // 2. CONVERSATION VIEW (Starts right from top, takes full weight(1f))
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    verticalArrangement = Arrangement.Top,
+                    contentPadding = PaddingValues(vertical = 4.dp)
+                ) {
+                    items(chatMessages.takeLast(6), key = { it.id }) { msg ->
+                        if (msg.isUser) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(20.dp))
+                                        .background(EllaBubbleUser)
+                                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = msg.text,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = FontWeight.Medium,
+                                                fontSize = 14.sp
+                                            ),
+                                            color = Color.White
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = null,
+                                            tint = Color.White.copy(alpha = 0.7f),
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            Box(modifier = Modifier.padding(vertical = 4.dp)) {
+                                EllaAssistantMessageCard(
+                                    message = msg,
+                                    isSpeaking = isSpeaking,
+                                    onToggleSpeak = {
+                                        if (isSpeaking) {
+                                            AutonomousApp.ttsManager.stop()
+                                        } else {
+                                            AutonomousApp.ttsManager.speak(msg.text)
+                                        }
+                                    },
+                                    onCopy = {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        val clip = ClipData.newPlainText("Assistant Response", msg.text)
+                                        clipboard.setPrimaryClip(clip)
+                                        AutonomousApp.deviceActionManager.vibrate(30)
+                                        Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onExecutePrompt = onExecuteCommand
+                                )
+                            }
+                        }
+                    }
+
+                    if (isExecuting) {
+                        item {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(DarkSurfaceVariant.copy(alpha = 0.85f))
+                                    .border(1.dp, DarkBorder, RoundedCornerShape(16.dp))
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = EllaGradient1
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = statusMessage.ifBlank { "Analyzing screen & executing autonomous actions..." },
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                    color = TextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // 3. BOTTOM INPUT SECTION
+                OverlayBottomInputSection(
+                    chatInputText = chatInputText,
+                    onChatInputChange = { chatInputText = it },
+                    isListeningToSpeech = isListeningToSpeech,
+                    isExecuting = isExecuting,
+                    gradientBorder = gradientBorder,
+                    pulseGlow = pulseGlow,
+                    speechHelper = speechHelper,
+                    onSpeechToggle = { isListeningToSpeech = it },
+                    onExecuteCommand = onExecuteCommand,
+                    onClearInput = { chatInputText = "" }
+                )
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            // Chat History Sidebar Drawer for Phone
+            ChatHistorySidebar(
+                isOpen = isHistoryOpen,
+                messages = chatMessages,
+                onClose = { isHistoryOpen = false },
+                onSelectMessage = { selectedMsg ->
+                    isHistoryOpen = false
+                    if (selectedMsg.isUser) {
+                        AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
+                        keyboardController?.hide()
+                        onExecuteCommand(selectedMsg.text)
+                    }
+                },
+                onDeleteMessage = { id ->
+                    AutonomousApp.coreEngine.deleteChatMessage(id)
+                },
+                onClearAll = {
+                    AutonomousApp.coreEngine.clearChatHistory()
+                    isHistoryOpen = false
+                }
+            )
+        }
+    }
+}
 
-            // 3. BOTTOM SECTION (Model Tag, Suggestions Row, Gradient Border Capsule)
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.Start
-            ) {
-                // Model Tag Pill (e.g. DeepSeek-R1 / Autonomous AI)
+@Composable
+fun OverlayBottomInputSection(
+    chatInputText: String,
+    onChatInputChange: (String) -> Unit,
+    isListeningToSpeech: Boolean,
+    isExecuting: Boolean,
+    gradientBorder: Brush,
+    pulseGlow: Float,
+    speechHelper: SpeechRecognitionHelper?,
+    onSpeechToggle: (Boolean) -> Unit,
+    onExecuteCommand: (String) -> Unit,
+    onClearInput: () -> Unit
+) {
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.Start
+    ) {
+        // Model Tag Pill
+        Box(
+            modifier = Modifier
+                .padding(start = 12.dp, bottom = 6.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color.White.copy(alpha = 0.95f))
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = "DeepSeek-R1",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp
+                ),
+                color = Color(0xFF4338CA)
+            )
+        }
+
+        // Horizontal Scrolling Prompt Suggestions
+        val suggestions = listOf(
+            "Champions Final: FREE 100MB 🔥",
+            "GTA 6 Changes Gun Mechanics for Realism! 🎮",
+            "Pause current playing music 🎵",
+            "Resume music playback ▶️",
+            "Battery & Memory Diagnostic ⚡",
+            "Search YouTube for Relax Lofi 🎧",
+            "Toggle device flashlight 💡",
+            "Scroll to bottom of active screen 📜"
+        )
+
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(suggestions) { suggestion ->
                 Box(
                     modifier = Modifier
-                        .padding(start = 12.dp, bottom = 8.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.White.copy(alpha = 0.95f))
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.White.copy(alpha = 0.92f))
+                        .border(1.dp, Color.White.copy(alpha = 0.3f), RoundedCornerShape(20.dp))
+                        .clickable {
+                            AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
+                            keyboardController?.hide()
+                            val cmd = when {
+                                suggestion.contains("Pause") -> "Pause the current playing music"
+                                suggestion.contains("Resume") -> "Resume music playback"
+                                suggestion.contains("Diagnostic") -> "Check battery percentage, RAM, and diagnostic"
+                                suggestion.contains("YouTube") -> "Search YouTube for relax lofi chill beats"
+                                suggestion.contains("flashlight") -> "Toggle device flashlight"
+                                suggestion.contains("Scroll") -> "Scroll to bottom of active screen"
+                                suggestion.contains("Champions") -> "Search latest news on Champions Final 100MB"
+                                suggestion.contains("GTA 6") -> "Search news about GTA 6 gun mechanics realism"
+                                else -> suggestion
+                            }
+                            onExecuteCommand(cmd)
+                        }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
                     Text(
-                        text = "DeepSeek-R1",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 10.sp
+                        text = suggestion,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
                         ),
-                        color = Color(0xFF4338CA)
+                        color = Color(0xFF1E293B)
                     )
-                }
-
-                // Horizontal Scrolling Prompt Suggestions (Right above input section)
-                val suggestions = listOf(
-                    "Champions Final: FREE 100MB 🔥",
-                    "GTA 6 Changes Gun Mechanics for Realism! 🎮",
-                    "Pause current playing music 🎵",
-                    "Resume music playback ▶️",
-                    "Battery & Memory Diagnostic ⚡",
-                    "Search YouTube for Relax Lofi 🎧",
-                    "Toggle device flashlight 💡",
-                    "Scroll to bottom of active screen 📜"
-                )
-
-                LazyRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(suggestions) { suggestion ->
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(Color.White.copy(alpha = 0.92f))
-                                .border(1.dp, Color.White.copy(alpha = 0.3f), RoundedCornerShape(20.dp))
-                                .clickable {
-                                    val cmd = when {
-                                        suggestion.contains("Pause") -> "Pause the current playing music"
-                                        suggestion.contains("Resume") -> "Resume music playback"
-                                        suggestion.contains("Diagnostic") -> "Check battery percentage, RAM, and diagnostic"
-                                        suggestion.contains("YouTube") -> "Search YouTube for relax lofi chill beats"
-                                        suggestion.contains("flashlight") -> "Toggle device flashlight"
-                                        suggestion.contains("Scroll") -> "Scroll to bottom of active screen"
-                                        suggestion.contains("Champions") -> "Search latest news on Champions Final 100MB"
-                                        suggestion.contains("GTA 6") -> "Search news about GTA 6 gun mechanics realism"
-                                        else -> suggestion
-                                    }
-                                    onExecuteCommand(cmd)
-                                }
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                        ) {
-                            Text(
-                                text = suggestion,
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
-                                ),
-                                color = Color(0xFF1E293B)
-                            )
-                        }
-                    }
-                }
-
-                // Capsule Input Bar with Illuminated Gradient Border
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(32.dp))
-                        .border(1.8.dp, gradientBorder, RoundedCornerShape(32.dp)),
-                    color = Color.White.copy(alpha = 0.95f),
-                    shadowElevation = 16.dp
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Synthesizer Dots when listening and input is empty
-                        if (isListeningToSpeech && chatInputText.isBlank()) {
-                            VoiceSynthesizerDots(
-                                isListening = true,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(vertical = 12.dp)
-                            )
-                        } else {
-                            // Text Input Field
-                            OutlinedTextField(
-                                value = chatInputText,
-                                onValueChange = { chatInputText = it },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 44.dp),
-                                placeholder = {
-                                    Text(
-                                        text = if (isListeningToSpeech) "Listening to your voice..." else "Feel free to ask me any questions...",
-                                        fontSize = 13.sp,
-                                        color = Color(0xFF94A3B8)
-                                    )
-                                },
-                                textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                    color = Color(0xFF1E293B),
-                                    fontSize = 13.sp
-                                ),
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                keyboardActions = KeyboardActions(
-                                    onSend = {
-                                        if (chatInputText.isNotBlank() && !isExecuting) {
-                                            val toSend = chatInputText.trim()
-                                            chatInputText = ""
-                                            keyboardController?.hide()
-                                            onExecuteCommand(toSend)
-                                        }
-                                    }
-                                ),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = Color.Transparent,
-                                    unfocusedBorderColor = Color.Transparent,
-                                    focusedContainerColor = Color.Transparent,
-                                    unfocusedContainerColor = Color.Transparent,
-                                    cursorColor = EllaGradient1
-                                )
-                            )
-                        }
-
-                        // Right Controls: Keyboard Switch / Mic / Send Plane
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            // Dynamic Action Icon (Mic when empty -> Send Plane when typing)
-                            if (chatInputText.isNotBlank()) {
-                                IconButton(
-                                    onClick = {
-                                        if (!isExecuting) {
-                                            val toSend = chatInputText.trim()
-                                            chatInputText = ""
-                                            keyboardController?.hide()
-                                            onExecuteCommand(toSend)
-                                        }
-                                    },
-                                    modifier = Modifier.size(36.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Send,
-                                        contentDescription = "Send Message",
-                                        tint = EllaGradient1,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            } else {
-                                IconButton(
-                                    onClick = {
-                                        if (isListeningToSpeech) {
-                                            speechHelper?.stopListening()
-                                            isListeningToSpeech = false
-                                        } else {
-                                            speechHelper?.startListening(continuous = false)
-                                            isListeningToSpeech = true
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .scale(if (isListeningToSpeech) pulseGlow else 1f)
-                                ) {
-                                    Icon(
-                                        imageVector = if (isListeningToSpeech) Icons.Default.GraphicEq else Icons.Default.Mic,
-                                        contentDescription = "Microphone",
-                                        tint = if (isListeningToSpeech) EllaGradient4 else Color(0xFF64748B),
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.width(2.dp))
-
-                            // Plus / Tools button
-                            IconButton(
-                                onClick = {
-                                    val quickQuery = "Provide current screen summary and available interactive buttons"
-                                    onExecuteCommand(quickQuery)
-                                },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "More Tools",
-                                    tint = Color(0xFF64748B),
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                        }
-                    }
                 }
             }
         }
 
-        // 4. CHAT HISTORY SIDEBAR DRAWER
-        ChatHistorySidebar(
-            isOpen = isHistoryOpen,
-            messages = chatMessages,
-            onClose = { isHistoryOpen = false },
-            onSelectMessage = { selectedMsg ->
-                isHistoryOpen = false
-                if (selectedMsg.isUser) {
-                    onExecuteCommand(selectedMsg.text)
+        // Capsule Input Bar with Illuminated Gradient Border
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(32.dp))
+                .border(1.8.dp, gradientBorder, RoundedCornerShape(32.dp)),
+            color = Color.White.copy(alpha = 0.95f),
+            shadowElevation = 16.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Synthesizer Dots when listening and input is empty
+                if (isListeningToSpeech && chatInputText.isBlank()) {
+                    VoiceSynthesizerDots(
+                        isListening = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(vertical = 12.dp)
+                    )
+                } else {
+                    // Text Input Field - requests focus on focus change, drops it on send/exit
+                    OutlinedTextField(
+                        value = chatInputText,
+                        onValueChange = onChatInputChange,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp)
+                            .onFocusChanged { focusState ->
+                                AutonomousOverlayService.getInstance()?.setOverlayFocusable(focusState.isFocused)
+                            },
+                        placeholder = {
+                            Text(
+                                text = if (isListeningToSpeech) "Listening to your voice..." else "Feel free to ask me any questions...",
+                                fontSize = 13.sp,
+                                color = Color(0xFF94A3B8)
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = Color(0xFF1E293B),
+                            fontSize = 13.sp
+                        ),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                if (chatInputText.isNotBlank() && !isExecuting) {
+                                    val toSend = chatInputText.trim()
+                                    onClearInput()
+                                    keyboardController?.hide()
+                                    AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
+                                    onExecuteCommand(toSend)
+                                }
+                            }
+                        ),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color.Transparent,
+                            unfocusedBorderColor = Color.Transparent,
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent,
+                            cursorColor = EllaGradient1
+                        )
+                    )
                 }
-            },
-            onDeleteMessage = { id ->
-                AutonomousApp.coreEngine.deleteChatMessage(id)
-            },
-            onClearAll = {
-                AutonomousApp.coreEngine.clearChatHistory()
-                isHistoryOpen = false
+
+                // Right Controls: Keyboard Switch / Mic / Send Plane
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (chatInputText.isNotBlank()) {
+                        IconButton(
+                            onClick = {
+                                if (!isExecuting) {
+                                    val toSend = chatInputText.trim()
+                                    onClearInput()
+                                    keyboardController?.hide()
+                                    AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
+                                    onExecuteCommand(toSend)
+                                }
+                            },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send Message",
+                                tint = EllaGradient1,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = {
+                                if (isListeningToSpeech) {
+                                    speechHelper?.stopListening()
+                                    onSpeechToggle(false)
+                                } else {
+                                    speechHelper?.startListening(continuous = false)
+                                    onSpeechToggle(true)
+                                }
+                            },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .scale(if (isListeningToSpeech) pulseGlow else 1f)
+                        ) {
+                            Icon(
+                                imageVector = if (isListeningToSpeech) Icons.Default.GraphicEq else Icons.Default.Mic,
+                                contentDescription = "Microphone",
+                                tint = if (isListeningToSpeech) EllaGradient4 else Color(0xFF64748B),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(2.dp))
+
+                    IconButton(
+                        onClick = {
+                            AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
+                            keyboardController?.hide()
+                            val quickQuery = "Provide current screen summary and available interactive buttons"
+                            onExecuteCommand(quickQuery)
+                        },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "More Tools",
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
             }
-        )
+        }
     }
 }
 
@@ -770,7 +1089,6 @@ fun EllaAssistantMessageCard(
     onExecutePrompt: (String) -> Unit
 ) {
     var isThoughtOpen by remember { mutableStateOf(false) }
-    var feedback by remember { mutableStateOf<Boolean?>(null) }
     var copied by remember { mutableStateOf(false) }
 
     Surface(
@@ -813,7 +1131,7 @@ fun EllaAssistantMessageCard(
                     )
                 )
 
-                // Tool Action Icons (Speaker, Copy, Thumbs Up / Down)
+                // Tool Action Icons (Speaker, Copy)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     // Speaker TTS Button (Waveform / Speaker)
                     IconButton(
@@ -845,38 +1163,6 @@ fun EllaAssistantMessageCard(
                             modifier = Modifier.size(16.dp)
                         )
                     }
-                }
-            }
-
-            // Thumbs Up / Down Feedback Row
-            Row(
-                modifier = Modifier.padding(top = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = { feedback = true },
-                    modifier = Modifier.size(24.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ThumbUp,
-                        contentDescription = "Helpful",
-                        tint = if (feedback == true) EllaGradient1 else Color(0xFF94A3B8),
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(2.dp))
-
-                IconButton(
-                    onClick = { feedback = false },
-                    modifier = Modifier.size(24.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ThumbDown,
-                        contentDescription = "Not Helpful",
-                        tint = if (feedback == false) RoseDanger else Color(0xFF94A3B8),
-                        modifier = Modifier.size(14.dp)
-                    )
                 }
             }
 

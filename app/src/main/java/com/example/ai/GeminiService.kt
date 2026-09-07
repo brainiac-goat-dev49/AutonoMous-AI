@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.util.Base64
 import android.util.Log
+import com.example.AutonomousApp
 import com.example.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -190,9 +191,11 @@ class GeminiService {
                     Autonomous Free-Will Principles:
                     1. When the user gives a command, plan and execute the required device actions immediately.
                     2. Never merely state that you will do an action without including the actionable command in the ACTIONS block.
-                    3. In your THOUGHT, describe your reasoning and what you observe.
-                    4. In your response text, provide a concise, friendly confirmation of what was executed.
-                    5. Set "isGoalCompleted": true when finished, or false if subsequent screen interaction is needed.
+                    3. If the user is inside an app (e.g. YouTube, Spotify, Chrome) and asks to switch tabs or sections (e.g. "switch to shorts", "go to downloads", "open subscriptions", "switch to library"), ALWAYS emit an ACCESSIBILITY_CLICK action with target "Shorts", "Downloads", "Subscriptions", etc.
+                    4. Check the 'Music Playing' state in the device context before pausing or resuming media. If no music is playing, tell the user honestly instead of claiming to pause.
+                    5. In your THOUGHT, describe your reasoning and what you observe.
+                    6. In your response text, provide a concise, friendly confirmation of what was executed.
+                    7. Set "isGoalCompleted": true when finished, or false if subsequent screen interaction is needed.
                     
                     CRITICAL ACTION FORMAT:
                     Wrap your JSON actions block between <<<ACTIONS and ACTIONS>>> tags:
@@ -586,14 +589,44 @@ class GeminiService {
 
         // 3. Generate natural, smart conversational responses
         when {
+            // Music Status Check
+            actions.any { it.type == "CHECK_MUSIC_STATUS" } -> {
+                val isPlaying = AutonomousApp.deviceActionManager.isMusicPlaying()
+                if (isPlaying) {
+                    responseText = "Yes, music or audio is currently playing on your device."
+                    thought = "Perceived active audio playback on device via AudioManager."
+                } else {
+                    responseText = "No, there is currently no music or audio playing on your device."
+                    thought = "Checked AudioManager: No audio is currently active or streaming."
+                }
+            }
+
             // Media Playback Controls
             actions.any { it.type == "MEDIA_PAUSE" } -> {
-                responseText = "Paused the currently playing music."
-                thought = "Dispatched KEYCODE_MEDIA_PAUSE and tapped on-screen pause control."
+                val isPlaying = AutonomousApp.deviceActionManager.isMusicPlaying()
+                if (!isPlaying) {
+                    responseText = "No music is currently playing on your device, so there was nothing to pause."
+                    thought = "Checked AudioManager: No active music stream."
+                    actions.removeAll { it.type == "MEDIA_PAUSE" }
+                } else {
+                    responseText = "Paused the currently playing music."
+                    thought = "Checked AudioManager: Active music stream. Dispatched KEYCODE_MEDIA_PAUSE and tapped on-screen pause control."
+                }
             }
             actions.any { it.type == "MEDIA_PLAY" } -> {
-                responseText = "Resumed music playback."
-                thought = "Dispatched KEYCODE_MEDIA_PLAY to AudioManager."
+                val isPlaying = AutonomousApp.deviceActionManager.isMusicPlaying()
+                if (isPlaying) {
+                    responseText = "Music is already playing."
+                    thought = "Checked AudioManager: Music is already active."
+                } else {
+                    responseText = "Resumed music playback."
+                    thought = "Dispatched KEYCODE_MEDIA_PLAY to AudioManager."
+                }
+            }
+            actions.any { it.type == "ACCESSIBILITY_CLICK" } -> {
+                val target = actions.first { it.type == "ACCESSIBILITY_CLICK" }.params["target"] as? String ?: "element"
+                responseText = "Switched to $target."
+                thought = "Targeted on-screen tab/element '$target' and dispatched click action."
             }
             actions.any { it.type == "MEDIA_PLAY_PAUSE" } -> {
                 responseText = "Toggled music playback."
@@ -813,6 +846,60 @@ class GeminiService {
         val actions = mutableListOf<AutonomousAction>()
         val p = prompt.lowercase().trim()
         if (p.isBlank()) return actions
+
+        // 0. In-App Tab Navigation / App Section Switching (e.g. "switch to shorts", "switch to downloads", "open subscriptions", "switch to library", "shorts")
+        if (p.contains("short")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Shorts")))
+            return actions
+        }
+        if (p.contains("download")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Downloads")))
+            return actions
+        }
+        if (p.contains("subscription")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Subscriptions")))
+            return actions
+        }
+        if (p.contains("library")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Library")))
+            return actions
+        }
+        if (p.contains("reels")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Reels")))
+            return actions
+        }
+        if (p.contains("trending") || p.contains("explore")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Trending")))
+            return actions
+        }
+        if (p.contains("profile") || p.contains("account") || p.contains(" you tab")) {
+            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "You")))
+            return actions
+        }
+
+        val tabMap = mapOf(
+            "notifications" to "Notifications",
+            "activity" to "Activity",
+            "feed" to "Feed",
+            "messages" to "Messages",
+            "chats" to "Chats",
+            "status" to "Status",
+            "calls" to "Calls"
+        )
+        for ((trigger, targetLabel) in tabMap) {
+            if (p.contains(trigger)) {
+                actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to targetLabel)))
+                return actions
+            }
+        }
+
+        // 0.1 Music Status Checks
+        if (p.contains("is music playing") || p.contains("is any music playing") || p.contains("check music") ||
+            p.contains("is song playing") || p.contains("is audio playing") || p.contains("music status") ||
+            p.contains("am i listening to music") || p.contains("is there music playing") || p.contains("is music on")) {
+            actions.add(AutonomousAction("CHECK_MUSIC_STATUS"))
+            return actions
+        }
 
         // 1. Media Playback Controls (Pause music, play music, skip, previous, stop)
         if (p.contains("pause music") || p.contains("pause the music") || p.contains("pause playing") || 

@@ -2,6 +2,11 @@ package com.example.device
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -22,6 +27,7 @@ class SpeechRecognitionHelper(
     private val tag = "SpeechRecognizerHelper"
     private var speechRecognizer: SpeechRecognizer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
@@ -32,8 +38,89 @@ class SpeechRecognitionHelper(
     private val _partialText = MutableStateFlow("")
     val partialText: StateFlow<String> = _partialText.asStateFlow()
 
-    var wakeWords = listOf("hey autonomous", "autonomous", "jarvis", "computer", "ai")
+    var wakeWords = listOf("hey autonomous", "autonomous", "jarvis", "computer", "ai", "ella", "hey ella", "assistant")
     var isContinuousMode = false
+    private var isPausedForOtherApp = false
+    private var isDestroyed = false
+
+    // Audio Focus listener to yield mic gracefully when other apps need audio/mic
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                Log.d(tag, "Audio focus lost ($focusChange). Pausing mic for other app.")
+                pauseForOtherApp()
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                Log.d(tag, "Audio focus gained. Checking and resuming mic listener.")
+                checkAndResumeIfMicClear()
+            }
+        }
+    }
+
+    // Audio Recording Callback for Android N_MR1+ (API 24+)
+    private var recordingCallback: AudioManager.AudioRecordingCallback? = null
+
+    init {
+        setupAudioRecordingCallback()
+    }
+
+    private fun setupAudioRecordingCallback() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1 && audioManager != null) {
+            try {
+                val callback = object : AudioManager.AudioRecordingCallback() {
+                    override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>?) {
+                        super.onRecordingConfigChanged(configs)
+                        val otherAppRecording = isOtherAppRecording(configs)
+                        if (otherAppRecording) {
+                            Log.d(tag, "Another app started audio recording. Pausing mic access immediately.")
+                            pauseForOtherApp()
+                        } else if (isPausedForOtherApp && isContinuousMode) {
+                            Log.d(tag, "Other app released mic. Restoring continuous wake listener.")
+                            checkAndResumeIfMicClear()
+                        }
+                    }
+                }
+                recordingCallback = callback
+                audioManager.registerAudioRecordingCallback(callback, mainHandler)
+            } catch (e: Exception) {
+                Log.w(tag, "Failed to register audio recording callback: ${e.message}")
+            }
+        }
+    }
+
+    private fun isOtherAppRecording(configs: List<AudioRecordingConfiguration>?): Boolean {
+        val am = audioManager
+        if (am != null && (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION)) {
+            return true
+        }
+        if (configs.isNullOrEmpty()) return false
+        val activeCount = configs.size
+        val ourListeningCount = if (_isListening.value) 1 else 0
+        return activeCount > ourListeningCount
+    }
+
+    fun checkAndResumeIfMicClear() {
+        if (!isContinuousMode || isDestroyed) return
+        val am = audioManager
+        if (am != null && (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION)) {
+            mainHandler.postDelayed({ checkAndResumeIfMicClear() }, 3000)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1 && am != null) {
+            try {
+                val configs = am.activeRecordingConfigurations
+                if (isOtherAppRecording(configs)) {
+                    mainHandler.postDelayed({ checkAndResumeIfMicClear() }, 3000)
+                    return
+                }
+            } catch (e: Exception) {
+                Log.w(tag, "Error checking active recording configs: ${e.message}")
+            }
+        }
+        resumeAfterOtherApp()
+    }
 
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
@@ -55,10 +142,27 @@ class SpeechRecognitionHelper(
         override fun onError(error: Int) {
             _isListening.value = false
             _rmsDb.value = 0f
-            // If continuous mode is enabled and error was no match or timeout, restart listening smoothly
-            if (isContinuousMode) {
+            Log.d(tag, "SpeechRecognizer error: $error")
+
+            // If mic is busy, in use by another app, or permissions changed, pause and check politely
+            if (error == SpeechRecognizer.ERROR_AUDIO ||
+                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+            ) {
+                if (isContinuousMode && !isDestroyed) {
+                    isPausedForOtherApp = true
+                    mainHandler.postDelayed({
+                        checkAndResumeIfMicClear()
+                    }, 3000)
+                    return
+                }
+            }
+
+            // Normal restart in continuous mode
+            if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
                 mainHandler.postDelayed({
-                    if (isContinuousMode) {
+                    if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
                         startListeningInternal()
                     }
                 }, 1000)
@@ -78,7 +182,6 @@ class SpeechRecognitionHelper(
 
                 if (matchedWakeWord != null) {
                     onHotwordDetected(matchedWakeWord)
-                    // If there's command text after the wake word, pass it too
                     val commandAfterWakeWord = lower.substringAfter(matchedWakeWord).trim()
                     if (commandAfterWakeWord.isNotBlank()) {
                         onCommandReceived(commandAfterWakeWord)
@@ -88,9 +191,9 @@ class SpeechRecognitionHelper(
                 }
             }
 
-            if (isContinuousMode) {
+            if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
                 mainHandler.postDelayed({
-                    if (isContinuousMode) {
+                    if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
                         startListeningInternal()
                     }
                 }, 500)
@@ -113,14 +216,41 @@ class SpeechRecognitionHelper(
         override fun onEvent(eventType: Int, params: Bundle?) {}
     }
 
+    fun pauseForOtherApp() {
+        isPausedForOtherApp = true
+        mainHandler.post {
+            try {
+                speechRecognizer?.stopListening()
+                speechRecognizer?.cancel()
+                _isListening.value = false
+                _rmsDb.value = 0f
+            } catch (e: Exception) {
+                Log.w(tag, "Error pausing speech recognizer: ${e.message}")
+            }
+        }
+    }
+
+    fun resumeAfterOtherApp() {
+        if (!isContinuousMode || isDestroyed) return
+        isPausedForOtherApp = false
+        mainHandler.postDelayed({
+            if (isContinuousMode && !isDestroyed) {
+                startListeningInternal()
+            }
+        }, 600)
+    }
+
     fun startListening(continuous: Boolean = false) {
+        isDestroyed = false
         isContinuousMode = continuous
+        isPausedForOtherApp = false
         mainHandler.post {
             startListeningInternal()
         }
     }
 
     private fun startListeningInternal() {
+        if (isPausedForOtherApp || isDestroyed) return
         try {
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
                 Log.w(tag, "Speech recognition not available on device")
@@ -153,9 +283,11 @@ class SpeechRecognitionHelper(
 
     fun stopListening() {
         isContinuousMode = false
+        isPausedForOtherApp = false
         mainHandler.post {
             try {
                 speechRecognizer?.stopListening()
+                speechRecognizer?.cancel()
                 _isListening.value = false
                 _rmsDb.value = 0f
             } catch (e: Exception) {
@@ -165,9 +297,15 @@ class SpeechRecognitionHelper(
     }
 
     fun destroy() {
+        isDestroyed = true
         isContinuousMode = false
+        isPausedForOtherApp = false
         mainHandler.post {
             try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1 && recordingCallback != null && audioManager != null) {
+                    audioManager.unregisterAudioRecordingCallback(recordingCallback!!)
+                    recordingCallback = null
+                }
                 speechRecognizer?.destroy()
                 speechRecognizer = null
                 _isListening.value = false

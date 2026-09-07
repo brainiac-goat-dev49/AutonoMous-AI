@@ -18,6 +18,7 @@ import com.example.device.ScreenRecorderManager
 import com.example.device.TextToSpeechManager
 import com.example.receiver.ScheduleAlarmReceiver
 import com.example.service.AutonomousAccessibilityService
+import com.example.service.AutonomousOverlayService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -157,6 +158,9 @@ class AutonomousCoreEngine(
         _isAutonomousLoopRunning.value = true
         _currentStatusMessage.value = "Understanding your request & planning actions..."
 
+        // Ensure HUD window drops focus so underlying apps retain keyboard and input focus
+        AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
+
         val executedActionsLog = mutableListOf<String>()
         val accumulatedThoughts = mutableListOf<String>()
         var finalAiResult: AutonomousAIResult? = null
@@ -211,6 +215,7 @@ class AutonomousCoreEngine(
                 Storage: Free ${telemetry.storageFreeGb}GB / Total ${telemetry.storageTotalGb}GB
                 Network: ${telemetry.networkType} (${if (telemetry.isNetworkConnected) "Online" else "Offline"})
                 Current Volume: ${deviceActionManager.getVolume()}%
+                Music Playing: ${if (deviceActionManager.isMusicPlaying()) "YES (Active Playback)" else "NO (Idle / Stopped)"}
                 Flashlight: ${if (deviceActionManager.isFlashlightActive()) "ON" else "OFF"}
                 Screen Recording: ${if (screenRecorderManager.isRecording.value) "ACTIVE (${screenRecorderManager.recordingDurationSeconds.value}s)" else "INACTIVE"}
                 AI Name: ${preferencesManager.aiName}
@@ -334,12 +339,25 @@ class AutonomousCoreEngine(
                         "MEDIA_PAUSE", "PAUSE_MUSIC", "PAUSE_PLAYBACK", "PAUSE_SONG", "STOP_MUSIC", "PAUSE" -> {
                             val res = deviceActionManager.pauseMedia()
                             executedActionsLog.add(res)
+                            if (res.contains("No music", ignoreCase = true)) {
+                                finalAiResult = finalAiResult?.copy(text = res) ?: AutonomousAIResult(res)
+                            }
                             delay(300)
                         }
                         "MEDIA_PLAY", "PLAY_MUSIC", "RESUME_MUSIC", "PLAY_SONG", "RESUME_PLAYBACK", "PLAY", "RESUME" -> {
                             val res = deviceActionManager.playMedia()
                             executedActionsLog.add(res)
+                            if (res.contains("already playing", ignoreCase = true)) {
+                                finalAiResult = finalAiResult?.copy(text = res) ?: AutonomousAIResult(res)
+                            }
                             delay(300)
+                        }
+                        "CHECK_MUSIC_STATUS", "MUSIC_STATUS", "IS_MUSIC_PLAYING" -> {
+                            val isPlaying = deviceActionManager.isMusicPlaying()
+                            val res = if (isPlaying) "Music is currently playing on the device." else "No music or audio is currently playing on the device."
+                            executedActionsLog.add(res)
+                            finalAiResult = finalAiResult?.copy(text = res) ?: AutonomousAIResult(res)
+                            delay(200)
                         }
                         "MEDIA_PLAY_PAUSE", "TOGGLE_MUSIC", "MEDIA_TOGGLE" -> {
                             val res = deviceActionManager.togglePlayPause()
