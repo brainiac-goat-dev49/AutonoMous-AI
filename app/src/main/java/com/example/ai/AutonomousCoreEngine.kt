@@ -569,6 +569,30 @@ class AutonomousCoreEngine(
                             scheduleExactAlarm(newTask.copy(id = id))
                             executedActionsLog.add("Scheduled '$title' in $delayMin min")
                         }
+                        "WAIT", "DELAY", "SLEEP", "PAUSE_WAIT" -> {
+                            val ms = (action.params["millis"] as? Number)?.toLong()
+                                ?: ((action.params["seconds"] as? Number)?.toDouble()?.times(1000))?.toLong()
+                                ?: 1000L
+                            executedActionsLog.add("Waiting ${ms}ms for UI to settle")
+                            delay(ms)
+                        }
+                        "COPY_TEXT", "COPY", "COPY_TO_CLIPBOARD" -> {
+                            val content = action.params["text"] as? String ?: action.params["content"] as? String ?: ""
+                            if (content.isNotBlank()) {
+                                deviceActionManager.copyToClipboard(content, "Autonomous AI Copy")
+                                executedActionsLog.add("Copied text to clipboard")
+                            }
+                        }
+                        "PASTE_TEXT", "PASTE", "PASTE_CLIPBOARD" -> {
+                            val clipContent = deviceActionManager.getClipboardContent()
+                            if (clipContent.isNotBlank()) {
+                                val target = action.params["target"] as? String
+                                deviceActionManager.typeIntoScreenInput(target, clipContent)
+                                executedActionsLog.add("Pasted clipboard text into input")
+                            } else {
+                                executedActionsLog.add("Clipboard is empty, nothing to paste")
+                            }
+                        }
                     }
                 }
             }

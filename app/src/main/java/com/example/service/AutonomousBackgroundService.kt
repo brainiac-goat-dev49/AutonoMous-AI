@@ -36,6 +36,11 @@ class AutonomousBackgroundService : Service() {
         const val ACTION_STOP = "com.example.action.STOP_SERVICE"
         const val ACTION_TOGGLE_WAKE = "com.example.action.TOGGLE_WAKE"
         const val ACTION_OPEN_OVERLAY = "com.example.action.OPEN_OVERLAY"
+        const val ACTION_PAUSE_MIC = "com.example.action.PAUSE_MIC"
+        const val ACTION_RESUME_MIC = "com.example.action.RESUME_MIC"
+
+        private var instanceRef: AutonomousBackgroundService? = null
+        fun getInstance(): AutonomousBackgroundService? = instanceRef
 
         fun startService(context: Context) {
             val intent = Intent(context, AutonomousBackgroundService::class.java).apply {
@@ -54,10 +59,25 @@ class AutonomousBackgroundService : Service() {
             }
             context.startService(intent)
         }
+
+        fun pauseMicForOverlay(context: Context) {
+            val intent = Intent(context, AutonomousBackgroundService::class.java).apply {
+                action = ACTION_PAUSE_MIC
+            }
+            context.startService(intent)
+        }
+
+        fun resumeMicFromOverlay(context: Context) {
+            val intent = Intent(context, AutonomousBackgroundService::class.java).apply {
+                action = ACTION_RESUME_MIC
+            }
+            context.startService(intent)
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
+        instanceRef = this
         acquireWakeLock()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -147,6 +167,16 @@ class AutonomousBackgroundService : Service() {
             }
             ACTION_OPEN_OVERLAY -> {
                 launchScreenOverlay()
+            }
+            ACTION_PAUSE_MIC -> {
+                Log.d(tag, "Overlay opened: pausing background wake word mic listener.")
+                speechHelper?.pauseForOtherApp()
+            }
+            ACTION_RESUME_MIC -> {
+                Log.d(tag, "Overlay closed: checking and resuming background wake word mic listener.")
+                if (AutonomousApp.preferencesManager.isWakeListenerEnabled) {
+                    speechHelper?.checkAndResumeIfMicClear()
+                }
             }
             else -> {
                 if (AutonomousApp.preferencesManager.isWakeListenerEnabled) {

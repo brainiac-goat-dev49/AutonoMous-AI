@@ -567,38 +567,71 @@ class AutonomousAccessibilityService : AccessibilityService() {
 
     private fun findClickableNode(node: AccessibilityNodeInfo?, target: String): AccessibilityNodeInfo? {
         if (node == null) return null
+        val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
+        collectClickableCandidates(node, target.trim(), candidates)
+        return candidates.maxByOrNull { it.second }?.first
+    }
 
+    private fun collectClickableCandidates(
+        node: AccessibilityNodeInfo?,
+        target: String,
+        candidates: MutableList<Pair<AccessibilityNodeInfo, Int>>
+    ) {
+        if (node == null) return
         val text = node.text?.toString() ?: ""
         val desc = node.contentDescription?.toString() ?: ""
         val viewId = node.viewIdResourceName ?: ""
 
-        val cleanTarget = target.trim()
-        val targets = mutableListOf(cleanTarget)
-        if (cleanTarget.equals("shorts", ignoreCase = true) || cleanTarget.equals("short", ignoreCase = true)) {
-            targets.addAll(listOf("shorts", "shorts tab", "shorts_tab", "tab_shorts", "shorts button", "shorts,"))
-        } else if (cleanTarget.equals("downloads", ignoreCase = true) || cleanTarget.equals("download", ignoreCase = true)) {
+        val targets = mutableListOf(target)
+        if (target.equals("shorts", ignoreCase = true) || target.equals("short", ignoreCase = true)) {
+            targets.addAll(listOf("shorts", "shorts tab", "shorts_tab", "tab_shorts", "shorts button"))
+        } else if (target.equals("downloads", ignoreCase = true) || target.equals("download", ignoreCase = true)) {
             targets.addAll(listOf("downloads", "download", "offline", "downloads_tab", "library", "you"))
-        } else if (cleanTarget.equals("subscriptions", ignoreCase = true) || cleanTarget.equals("subscription", ignoreCase = true)) {
-            targets.addAll(listOf("subscriptions", "subscriptions_tab", "subscriptions,"))
-        } else if (cleanTarget.equals("library", ignoreCase = true)) {
+        } else if (target.equals("subscriptions", ignoreCase = true) || target.equals("subscription", ignoreCase = true)) {
+            targets.addAll(listOf("subscriptions", "subscriptions_tab"))
+        } else if (target.equals("library", ignoreCase = true)) {
             targets.addAll(listOf("library", "library_tab", "you"))
-        } else if (cleanTarget.equals("home", ignoreCase = true)) {
+        } else if (target.equals("home", ignoreCase = true)) {
             targets.addAll(listOf("home", "home_tab", "tab_home"))
         }
 
-        val matches = targets.any { t ->
-            text.contains(t, ignoreCase = true) ||
-            desc.contains(t, ignoreCase = true) ||
-            viewId.contains(t, ignoreCase = true)
+        var score = 0
+        val isClickable = node.isClickable || hasClickableParent(node)
+
+        for (t in targets) {
+            if (text.equals(t, ignoreCase = true) || desc.equals(t, ignoreCase = true) || viewId.equals(t, ignoreCase = true)) {
+                score = if (isClickable) 100 else 50
+                break
+            } else if (text.contains(t, ignoreCase = true) || desc.contains(t, ignoreCase = true) || viewId.contains(t, ignoreCase = true)) {
+                score = if (isClickable) 80 else 30
+                break
+            }
         }
 
-        if (matches) {
-            return node
+        if (score > 0) {
+            val targetNode = if (node.isClickable) node else (findClickableParent(node) ?: node)
+            candidates.add(targetNode to score)
         }
 
         for (i in 0 until node.childCount) {
-            val found = findClickableNode(node.getChild(i), target)
-            if (found != null) return found
+            collectClickableCandidates(node.getChild(i), target, candidates)
+        }
+    }
+
+    private fun hasClickableParent(node: AccessibilityNodeInfo?): Boolean {
+        var current = node?.parent
+        while (current != null) {
+            if (current.isClickable) return true
+            current = current.parent
+        }
+        return false
+    }
+
+    private fun findClickableParent(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        var current = node?.parent
+        while (current != null) {
+            if (current.isClickable) return current
+            current = current.parent
         }
         return null
     }

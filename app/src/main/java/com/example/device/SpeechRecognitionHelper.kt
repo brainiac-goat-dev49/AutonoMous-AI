@@ -159,14 +159,14 @@ class SpeechRecognitionHelper(
                     isPausedForOtherApp = true
                     mainHandler.postDelayed({
                         checkAndResumeIfMicClear()
-                    }, 4000)
+                    }, 2000)
                     return
                 }
             }
 
-            // Normal restart in continuous mode with backoff for timeouts/no match
+            // Seamless immediate restart in continuous mode for smooth live listening without retrying loops
             if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
-                val delay = if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) 2000L else 1000L
+                val delay = if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) 300L else 500L
                 mainHandler.postDelayed({
                     if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
                         startListeningInternal()
