@@ -60,18 +60,18 @@ class GeminiService {
         customEndpoint: String = "",
         isNetworkAvailable: Boolean = true
     ): AutonomousAIResult = withContext(Dispatchers.IO) {
-        // 1. Proactive Offline Detection: If network is offline or explicitly in Offline Mode
-        val isExplicitOffline = platform.equals("OFFLINE", ignoreCase = true) || 
-                model.contains("offline", ignoreCase = true) || 
-                !isNetworkAvailable ||
-                deviceContext.contains("Offline", ignoreCase = true)
-
-        if (isExplicitOffline) {
-            Log.i(tag, "Proactive Offline routing active (isNetworkAvailable=$isNetworkAvailable). Routing to Local Neural Engine.")
-            return@withContext processOfflineNeuralEngine(prompt, deviceContext, bitmap)
+        val effectiveApiKey = if (customApiKey.isNotBlank()) customApiKey else BuildConfig.GEMINI_API_KEY
+        if (effectiveApiKey.isBlank() || effectiveApiKey == "MY_GEMINI_API_KEY") {
+            Log.e(tag, "No active API key configured.")
+            return@withContext AutonomousAIResult(
+                text = "Please configure your API key in Settings to use AutonoMous AI.",
+                thought = "Error: No API key configured. Please enter your Gemini or OpenAI API key in Settings.",
+                actionsToExecute = emptyList(),
+                isGoalCompleted = true
+            )
         }
 
-        // 2. OpenAI / Custom compatible API
+        // 1. OpenAI / Custom compatible API
         if (platform.equals("OPENAI", ignoreCase = true)) {
             val key = if (customApiKey.isNotBlank()) customApiKey else BuildConfig.GEMINI_API_KEY
             val openAiModel = if (model.isNotBlank() && !model.contains("gemini")) model else "gpt-4o-mini"
@@ -92,17 +92,15 @@ class GeminiService {
             } catch (e: Exception) {
                 Log.w(tag, "OpenAI execution exception: ${e.message}")
             }
-            Log.w(tag, "OpenAI API unavailable. Falling back to On-Device Autonomous Engine.")
-            return@withContext processOfflineNeuralEngine(prompt, deviceContext, bitmap)
+            return@withContext AutonomousAIResult(
+                text = "Failed to communicate with OpenAI API. Please check your API key and connection.",
+                thought = "OpenAI API request failed",
+                actionsToExecute = emptyList(),
+                isGoalCompleted = true
+            )
         }
 
-        // 3. Google Gemini API
-        val effectiveApiKey = if (customApiKey.isNotBlank()) customApiKey else BuildConfig.GEMINI_API_KEY
-        if (effectiveApiKey.isBlank() || effectiveApiKey == "MY_GEMINI_API_KEY") {
-            Log.i(tag, "No active Gemini API key configured. Executing via On-Device Autonomous Engine.")
-            return@withContext processOfflineNeuralEngine(prompt, deviceContext, bitmap)
-        }
-
+        // 2. Google Gemini API
         // Fast candidate model list
         val candidateModels = if (model.isNotBlank() && model.contains("gemini")) {
             listOf(model, "gemini-2.5-flash")
@@ -110,6 +108,7 @@ class GeminiService {
             listOf("gemini-2.5-flash", "gemini-1.5-flash")
         }
 
+        var lastError = "Unknown error"
         for (m in candidateModels) {
             try {
                 val result = tryCallGeminiModel(
@@ -142,19 +141,18 @@ class GeminiService {
                 if (retryResult != null) {
                     return@withContext retryResult
                 }
-            } catch (e: UnknownHostException) {
-                Log.w(tag, "Network host unreachable. Device is offline. Executing On-Device Engine.")
-                break
-            } catch (e: SocketTimeoutException) {
-                Log.w(tag, "Network socket timed out. Switching to On-Device Engine.")
-                break
             } catch (e: Exception) {
-                Log.w(tag, "Model $m call encountered error: ${e.message}")
+                lastError = e.message ?: "Network error"
+                Log.w(tag, "Model $m call encountered error: $lastError")
             }
         }
 
-        Log.i(tag, "Online models unavailable. Executing Local On-Device Neural Engine.")
-        processOfflineNeuralEngine(prompt, deviceContext, bitmap)
+        AutonomousAIResult(
+            text = "Unable to connect to Gemini API. Please verify your API key and network connection.",
+            thought = "Gemini API request failed: $lastError",
+            actionsToExecute = emptyList(),
+            isGoalCompleted = true
+        )
     }
 
     private fun tryCallGeminiModel(

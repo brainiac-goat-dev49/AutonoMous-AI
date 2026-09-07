@@ -31,7 +31,6 @@ class PreferencesManager(context: Context) {
         const val MODE_MANUAL = "MANUAL"
         const val PLATFORM_GEMINI = "GEMINI"
         const val PLATFORM_OPENAI = "OPENAI"
-        const val PLATFORM_OFFLINE = "OFFLINE"
         const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
     }
 
@@ -90,7 +89,10 @@ class PreferencesManager(context: Context) {
         get() = confirmationMode == MODE_MANUAL
 
     var aiPlatform: String
-        get() = prefs.getString(KEY_AI_PLATFORM, PLATFORM_GEMINI) ?: PLATFORM_GEMINI
+        get() {
+            val p = prefs.getString(KEY_AI_PLATFORM, PLATFORM_GEMINI) ?: PLATFORM_GEMINI
+            return if (p.equals("OFFLINE", ignoreCase = true)) PLATFORM_GEMINI else p
+        }
         set(value) = prefs.edit().putString(KEY_AI_PLATFORM, value).apply()
 
     var selectedModel: String

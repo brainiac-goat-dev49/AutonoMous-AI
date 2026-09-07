@@ -50,6 +50,11 @@ class AutonomousApp : Application() {
         super.onCreate()
         instance = this
         createNotificationChannels()
+        try {
+            AutonomousBackgroundService.startService(this)
+        } catch (e: Exception) {
+            // ignore
+        }
     }
 
     private fun createNotificationChannels() {

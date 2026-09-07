@@ -338,7 +338,7 @@ fun SettingsScreen(
                             color = TextPrimary
                         )
                         Text(
-                            text = "Switch between Google Gemini, OpenAI, or 100% Offline Models",
+                            text = "Switch between Google Gemini and OpenAI cloud models with API keys",
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                             color = TextSecondary
                         )
@@ -405,28 +405,6 @@ fun SettingsScreen(
                             labelColor = TextSecondary
                         )
                     )
-
-                    // 100% Offline Model
-                    FilterChip(
-                        selected = aiPlatform == PreferencesManager.PLATFORM_OFFLINE,
-                        onClick = {
-                            aiPlatform = PreferencesManager.PLATFORM_OFFLINE
-                            prefs.aiPlatform = PreferencesManager.PLATFORM_OFFLINE
-                            selectedModel = "offline-neural-engine"
-                            prefs.selectedModel = "offline-neural-engine"
-                        },
-                        label = { Text("Offline On-Device", fontSize = 11.sp) },
-                        leadingIcon = {
-                            Icon(Icons.Default.CloudOff, contentDescription = null, modifier = Modifier.size(14.dp))
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = EmeraldSuccess,
-                            selectedLabelColor = DarkBackground,
-                            selectedLeadingIconColor = DarkBackground,
-                            containerColor = DarkSurfaceHighlight,
-                            labelColor = TextSecondary
-                        )
-                    )
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -446,13 +424,10 @@ fun SettingsScreen(
                         "gemini-1.5-flash",
                         "gemini-1.5-pro"
                     )
-                    PreferencesManager.PLATFORM_OPENAI -> listOf(
+                    else -> listOf(
                         "gpt-4o",
                         "gpt-4o-mini",
                         "gpt-4-turbo"
-                    )
-                    else -> listOf(
-                        "offline-neural-engine"
                     )
                 }
 
@@ -463,7 +438,6 @@ fun SettingsScreen(
                     availableModels.forEach { m ->
                         val isSelected = selectedModel.equals(m, ignoreCase = true)
                         val chipColor = when (aiPlatform) {
-                            PreferencesManager.PLATFORM_OFFLINE -> EmeraldSuccess
                             PreferencesManager.PLATFORM_OPENAI -> PurpleAccent
                             else -> CyanPrimary
                         }
@@ -474,10 +448,7 @@ fun SettingsScreen(
                                 prefs.selectedModel = m
                             },
                             label = {
-                                Text(
-                                    if (m == "offline-neural-engine") "Local Neural Rule Engine (100% Offline)" else m,
-                                    fontSize = 11.sp
-                                )
+                                Text(m, fontSize = 11.sp)
                             },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = chipColor,
@@ -489,48 +460,82 @@ fun SettingsScreen(
                     }
                 }
 
-                // If not offline, show API Key and Endpoint fields
-                if (aiPlatform != PreferencesManager.PLATFORM_OFFLINE) {
-                    Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
+                Text(
+                    text = "Custom API Key (Optional):",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = TextSecondary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+
+                OutlinedTextField(
+                    value = customApiKey,
+                    onValueChange = {
+                        customApiKey = it
+                        prefs.customApiKey = it
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = {
+                        Text(
+                            text = if (aiPlatform == PreferencesManager.PLATFORM_GEMINI) "Default environment key active" else "Enter OpenAI API Key (sk-...)",
+                            fontSize = 12.sp,
+                            color = TextMuted
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(Icons.Default.Key, contentDescription = null, tint = CyanPrimary, modifier = Modifier.size(16.dp))
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { isApiKeyVisible = !isApiKeyVisible }) {
+                            Icon(
+                                imageVector = if (isApiKeyVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = null,
+                                tint = TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    },
+                    visualTransformation = if (isApiKeyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CyanPrimary,
+                        unfocusedBorderColor = DarkBorder,
+                        focusedContainerColor = DarkBackground,
+                        unfocusedContainerColor = DarkBackground,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    singleLine = true
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Custom API Endpoint (for OpenAI proxies or custom servers)
+                if (aiPlatform == PreferencesManager.PLATFORM_OPENAI) {
                     Text(
-                        text = "Custom API Key (Optional):",
+                        text = "Custom API Endpoint (Optional):",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = TextSecondary
                     )
                     Spacer(modifier = Modifier.height(4.dp))
 
                     OutlinedTextField(
-                        value = customApiKey,
+                        value = customEndpoint,
                         onValueChange = {
-                            customApiKey = it
-                            prefs.customApiKey = it
+                            customEndpoint = it
+                            prefs.customApiEndpoint = it
                         },
                         modifier = Modifier.fillMaxWidth(),
                         placeholder = {
                             Text(
-                                text = if (aiPlatform == PreferencesManager.PLATFORM_GEMINI) "Default environment key active" else "Enter OpenAI API Key (sk-...)",
+                                text = "https://api.openai.com/v1/chat/completions",
                                 fontSize = 12.sp,
                                 color = TextMuted
                             )
                         },
-                        leadingIcon = {
-                            Icon(Icons.Default.Key, contentDescription = null, tint = CyanPrimary, modifier = Modifier.size(16.dp))
-                        },
-                        trailingIcon = {
-                            IconButton(onClick = { isApiKeyVisible = !isApiKeyVisible }) {
-                                Icon(
-                                    imageVector = if (isApiKeyVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = null,
-                                    tint = TextSecondary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        },
-                        visualTransformation = if (isApiKeyVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = CyanPrimary,
+                            focusedBorderColor = PurpleAccent,
                             unfocusedBorderColor = DarkBorder,
                             focusedContainerColor = DarkBackground,
                             unfocusedContainerColor = DarkBackground,
@@ -539,58 +544,6 @@ fun SettingsScreen(
                         ),
                         singleLine = true
                     )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    // Custom API Endpoint (for OpenAI proxies or custom servers)
-                    if (aiPlatform == PreferencesManager.PLATFORM_OPENAI) {
-                        Text(
-                            text = "Custom API Endpoint (Optional):",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = TextSecondary
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-
-                        OutlinedTextField(
-                            value = customEndpoint,
-                            onValueChange = {
-                                customEndpoint = it
-                                prefs.customApiEndpoint = it
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            placeholder = {
-                                Text(
-                                    text = "https://api.openai.com/v1/chat/completions",
-                                    fontSize = 12.sp,
-                                    color = TextMuted
-                                )
-                            },
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = PurpleAccent,
-                                unfocusedBorderColor = DarkBorder,
-                                focusedContainerColor = DarkBackground,
-                                unfocusedContainerColor = DarkBackground,
-                                focusedTextColor = TextPrimary,
-                                unfocusedTextColor = TextPrimary
-                            ),
-                            singleLine = true
-                        )
-                    }
-                } else {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(EmeraldSuccess.copy(alpha = 0.15f))
-                            .border(1.dp, EmeraldSuccess.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                            .padding(10.dp)
-                    ) {
-                        Text(
-                            text = "⚡ Local Offline Neural Engine operates with 0% network usage. All gestures, screen perception, app navigation, flashlight, alarms, and modal handling run 100% locally on your device.",
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, color = EmeraldSuccess)
-                        )
-                    }
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
