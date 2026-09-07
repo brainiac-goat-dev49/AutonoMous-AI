@@ -1,0 +1,502 @@
+package com.example.service
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import com.example.data.DetectedButtonAction
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+
+data class ScreenElementNode(
+    val text: String,
+    val contentDescription: String,
+    val className: String,
+    val viewId: String,
+    val isClickable: Boolean,
+    val isEditable: Boolean,
+    val isScrollable: Boolean,
+    val bounds: Rect
+)
+
+class AutonomousAccessibilityService : AccessibilityService() {
+
+    companion object {
+        private const val TAG = "AutonomousAccessibility"
+        private var instanceRef: AutonomousAccessibilityService? = null
+
+        fun getInstance(): AutonomousAccessibilityService? = instanceRef
+
+        fun isServiceRunning(): Boolean = instanceRef != null
+
+        private val _currentActivePackage = MutableStateFlow("Unknown")
+        val currentActivePackage: StateFlow<String> = _currentActivePackage.asStateFlow()
+
+        private val _lastScreenSummary = MutableStateFlow("Accessibility standby")
+        val lastScreenSummary: StateFlow<String> = _lastScreenSummary.asStateFlow()
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        try {
+            val info = serviceInfo ?: AccessibilityServiceInfo()
+            info.eventTypes = AccessibilityEvent.TYPES_ALL_MASK
+            info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            info.notificationTimeout = 100
+            info.flags = info.flags or
+                    AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            serviceInfo = info
+        } catch (e: Exception) {
+            Log.e(TAG, "Error configuring serviceInfo: ${e.message}")
+        }
+        instanceRef = this
+        Log.i(TAG, "Autonomous Accessibility Service connected successfully")
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        val pkg = event.packageName?.toString()
+        if (!pkg.isNullOrBlank()) {
+            _currentActivePackage.value = pkg
+        }
+    }
+
+    override fun onInterrupt() {
+        Log.w(TAG, "Autonomous Accessibility Service interrupted")
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (instanceRef == this) {
+            instanceRef = null
+        }
+    }
+
+    fun getScreenNodes(): List<ScreenElementNode> {
+        val rootNode = rootInActiveWindow ?: return emptyList()
+        val results = mutableListOf<ScreenElementNode>()
+        traverseNodes(rootNode, results)
+        return results
+    }
+
+    private fun traverseNodes(node: AccessibilityNodeInfo?, list: MutableList<ScreenElementNode>) {
+        if (node == null) return
+
+        val text = node.text?.toString() ?: ""
+        val desc = node.contentDescription?.toString() ?: ""
+        val cls = node.className?.toString() ?: ""
+        val viewId = node.viewIdResourceName ?: ""
+        val isClickable = node.isClickable
+        val isEditable = node.isEditable
+        val isScrollable = node.isScrollable
+
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+
+        if (text.isNotBlank() || desc.isNotBlank() || isClickable || isEditable || isScrollable) {
+            list.add(
+                ScreenElementNode(
+                    text = text,
+                    contentDescription = desc,
+                    className = cls,
+                    viewId = viewId,
+                    isClickable = isClickable,
+                    isEditable = isEditable,
+                    isScrollable = isScrollable,
+                    bounds = bounds
+                )
+            )
+        }
+
+        for (i in 0 until node.childCount) {
+            traverseNodes(node.getChild(i), list)
+        }
+    }
+
+    fun getScreenSummary(): String {
+        val rootNode = rootInActiveWindow ?: return "Active Screen: Empty / Protected window"
+        val nodes = mutableListOf<ScreenElementNode>()
+        traverseNodes(rootNode, nodes)
+
+        val activePkg = _currentActivePackage.value
+        val editableFields = nodes.filter { it.isEditable || it.className.contains("EditText", ignoreCase = true) }
+        val clickableButtons = nodes.filter { it.isClickable && (it.text.isNotBlank() || it.contentDescription.isNotBlank()) }
+        val textHeaders = nodes.filter { it.text.isNotBlank() && !it.isEditable }.take(10)
+
+        val sb = StringBuilder()
+        sb.append("Current App: $activePkg\n")
+
+        if (editableFields.isNotEmpty()) {
+            sb.append("Editable Fields:\n")
+            editableFields.forEach {
+                val label = it.text.ifBlank { it.contentDescription }.ifBlank { it.viewId }
+                sb.append("- Input field: \"$label\"\n")
+            }
+        }
+
+        if (clickableButtons.isNotEmpty()) {
+            sb.append("Clickable Elements:\n")
+            clickableButtons.forEach {
+                val label = it.text.ifBlank { it.contentDescription }.ifBlank { it.viewId }
+                sb.append("- Button: \"$label\"\n")
+            }
+        }
+
+        if (textHeaders.isNotEmpty()) {
+            sb.append("Visible Texts:\n")
+            textHeaders.forEach {
+                sb.append("- \"${it.text}\"\n")
+            }
+        }
+
+        val summary = sb.toString().trim()
+        _lastScreenSummary.value = summary
+        return summary
+    }
+
+    fun getInteractiveScreenButtons(): List<DetectedButtonAction> {
+        val rootNode = rootInActiveWindow ?: return emptyList()
+        val nodes = mutableListOf<ScreenElementNode>()
+        traverseNodes(rootNode, nodes)
+
+        val clickableNodes = nodes.filter { it.isClickable && (it.text.isNotBlank() || it.contentDescription.isNotBlank()) }
+        val results = mutableListOf<DetectedButtonAction>()
+        val seenLabels = mutableSetOf<String>()
+
+        val modalKeywords = listOf(
+            "accept", "agree", "allow", "continue", "reject", "deny", "cancel", "don't allow",
+            "skip", "got it", "ok", "dismiss", "close", "confirm", "next", "save", "proceed",
+            "yes", "no", "sign in", "install", "open", "update", "agree and continue"
+        )
+
+        for (node in clickableNodes) {
+            val label = node.text.ifBlank { node.contentDescription }.trim()
+            if (label.isNotBlank() && !seenLabels.contains(label.lowercase())) {
+                seenLabels.add(label.lowercase())
+                val isModal = modalKeywords.any { label.contains(it, ignoreCase = true) }
+                results.add(
+                    DetectedButtonAction(
+                        label = label,
+                        viewId = node.viewId,
+                        centerX = node.bounds.centerX().toFloat(),
+                        centerY = node.bounds.centerY().toFloat(),
+                        isSuggested = isModal,
+                        isModalAction = isModal
+                    )
+                )
+            }
+        }
+
+        return results
+    }
+
+    fun typeTextIntoInput(targetHintOrId: String?, textToType: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+
+        // 1. Search for specific node matching target hint/ID/text
+        val targetNode = if (!targetHintOrId.isNullOrBlank()) {
+            findEditableNode(root, targetHintOrId)
+        } else {
+            findFirstEditableNode(root)
+        }
+
+        if (targetNode != null) {
+            val bundle = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
+            }
+            val result = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
+            if (!result) {
+                // Fallback: clipboard paste
+                targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("AI_TYPE", textToType))
+                targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
+            return true
+        }
+
+        // 2. Fallback to currently focused node
+        val focusedNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focusedNode != null) {
+            val bundle = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
+            }
+            return focusedNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
+        }
+
+        return false
+    }
+
+    fun clearInput(targetHintOrId: String? = null): Boolean {
+        return typeTextIntoInput(targetHintOrId, "")
+    }
+
+    fun clickElement(targetTextOrIdOrDesc: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val node = findClickableNode(root, targetTextOrIdOrDesc)
+        if (node != null) {
+            return performClickOnNodeOrParent(node)
+        }
+        return false
+    }
+
+    fun clickFirstButton(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val node = findFirstClickableButton(root)
+        if (node != null) {
+            return performClickOnNodeOrParent(node)
+        }
+        return false
+    }
+
+    fun scroll(forward: Boolean = true): Boolean {
+        val root = rootInActiveWindow
+        var success = false
+        if (root != null) {
+            val scrollable = findFirstScrollableNode(root) ?: root
+            val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            try {
+                success = scrollable.performAction(action)
+            } catch (e: Exception) {
+                Log.w(TAG, "Standard node scroll action failed: ${e.message}")
+            }
+        }
+
+        // Gesture swipe fallback for Android N+ if node-based scroll failed or was not accepted
+        if (!success && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels.toFloat()
+            val h = dm.heightPixels.toFloat()
+            success = if (forward) {
+                // Swipe UP to scroll DOWN
+                swipeGesture(w / 2f, h * 0.75f, w / 2f, h * 0.25f, 300)
+            } else {
+                // Swipe DOWN to scroll UP
+                swipeGesture(w / 2f, h * 0.25f, w / 2f, h * 0.75f, 300)
+            }
+        }
+        return success
+    }
+
+    fun scrollToBottom(): Boolean {
+        var anySuccess = false
+        for (i in 0 until 5) {
+            val scrolled = scroll(forward = true)
+            if (scrolled) anySuccess = true
+        }
+        return anySuccess
+    }
+
+    fun scrollToTop(): Boolean {
+        var anySuccess = false
+        for (i in 0 until 5) {
+            val scrolled = scroll(forward = false)
+            if (scrolled) anySuccess = true
+        }
+        return anySuccess
+    }
+
+    // System Navigation Actions
+    fun openRecentApps(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_RECENTS)
+    }
+
+    fun goHome(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_HOME)
+    }
+
+    fun goBack(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_BACK)
+    }
+
+    fun openNotifications(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+    }
+
+    fun openQuickSettings(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+    }
+
+    fun takeScreenshot(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+        } else false
+    }
+
+    suspend fun captureScreenBitmap(): Bitmap? = suspendCancellableCoroutine { continuation ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    applicationContext.mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshotResult: ScreenshotResult) {
+                            val hardwareBuffer = screenshotResult.hardwareBuffer
+                            val colorSpace = screenshotResult.colorSpace
+                            try {
+                                val hwBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace)
+                                val softBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                                hwBitmap?.recycle()
+                                hardwareBuffer.close()
+                                if (continuation.isActive) {
+                                    continuation.resume(softBitmap)
+                                }
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Error wrapping hardware buffer: ${e.message}")
+                                hardwareBuffer.close()
+                                if (continuation.isActive) continuation.resume(null)
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            Log.e(TAG, "Screenshot capture failed with code: $errorCode")
+                            if (continuation.isActive) continuation.resume(null)
+                        }
+                    }
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Exception during takeScreenshot: ${e.message}")
+                if (continuation.isActive) continuation.resume(null)
+            }
+        } else {
+            if (continuation.isActive) continuation.resume(null)
+        }
+    }
+
+    fun clickCoordinates(x: Float, y: Float): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val path = Path().apply {
+                moveTo(x, y)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0, 100)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            return dispatchGesture(gesture, null, null)
+        }
+        return false
+    }
+
+    fun swipeGesture(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 300): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val path = Path().apply {
+                moveTo(startX, startY)
+                lineTo(endX, endY)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            return dispatchGesture(gesture, null, null)
+        }
+        return false
+    }
+
+    fun lockScreen(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+        } else false
+    }
+
+    // Helper node search algorithms
+    private fun findEditableNode(node: AccessibilityNodeInfo?, target: String): AccessibilityNodeInfo? {
+        if (node == null) return null
+
+        val text = node.text?.toString() ?: ""
+        val desc = node.contentDescription?.toString() ?: ""
+        val viewId = node.viewIdResourceName ?: ""
+        val isEditable = node.isEditable || node.className?.contains("EditText", ignoreCase = true) == true
+
+        if (isEditable) {
+            if (text.contains(target, ignoreCase = true) ||
+                desc.contains(target, ignoreCase = true) ||
+                viewId.contains(target, ignoreCase = true)
+            ) {
+                return node
+            }
+        }
+
+        for (i in 0 until node.childCount) {
+            val found = findEditableNode(node.getChild(i), target)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun findFirstEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable || node.className?.contains("EditText", ignoreCase = true) == true) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findFirstEditableNode(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun findClickableNode(node: AccessibilityNodeInfo?, target: String): AccessibilityNodeInfo? {
+        if (node == null) return null
+
+        val text = node.text?.toString() ?: ""
+        val desc = node.contentDescription?.toString() ?: ""
+        val viewId = node.viewIdResourceName ?: ""
+
+        if (text.contains(target, ignoreCase = true) ||
+            desc.contains(target, ignoreCase = true) ||
+            viewId.contains(target, ignoreCase = true)
+        ) {
+            return node
+        }
+
+        for (i in 0 until node.childCount) {
+            val found = findClickableNode(node.getChild(i), target)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun findFirstClickableButton(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isClickable && (node.text?.isNotBlank() == true || node.contentDescription?.isNotBlank() == true)) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findFirstClickableButton(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun findFirstScrollableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isScrollable) return node
+        for (i in 0 until node.childCount) {
+            val found = findFirstScrollableNode(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun performClickOnNodeOrParent(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        while (current != null) {
+            if (current.isClickable) {
+                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            current = current.parent
+        }
+        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+}

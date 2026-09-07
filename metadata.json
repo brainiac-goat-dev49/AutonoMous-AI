@@ -1,0 +1,8 @@
+{
+  "name": "AutonoMous AI",
+  "description": "An autonomous desktop and mobile assistant that manages tasks, schedules, and device interactions via voice commands.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

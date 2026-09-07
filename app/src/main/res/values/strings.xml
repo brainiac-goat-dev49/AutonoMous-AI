@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">AutonoMous AI</string>
+    <string name="accessibility_service_description">Enables AutonoMous AI to inspect screen UI elements, type into text inputs, click buttons, and perform system navigation gestures autonomously.</string>
+</resources>
