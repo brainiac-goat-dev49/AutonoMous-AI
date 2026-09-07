@@ -124,10 +124,14 @@ class SpeechRecognitionHelper(
 
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            _isListening.value = true
+            if (!isContinuousMode) {
+                _isListening.value = true
+            }
         }
 
-        override fun onBeginningOfSpeech() {}
+        override fun onBeginningOfSpeech() {
+            _isListening.value = true
+        }
 
         override fun onRmsChanged(rmsdB: Float) {
             _rmsDb.value = (rmsdB + 2f).coerceIn(0f, 10f)
@@ -136,6 +140,7 @@ class SpeechRecognitionHelper(
         override fun onBufferReceived(buffer: ByteArray?) {}
 
         override fun onEndOfSpeech() {
+            _isListening.value = false
             _rmsDb.value = 0f
         }
 
@@ -154,18 +159,19 @@ class SpeechRecognitionHelper(
                     isPausedForOtherApp = true
                     mainHandler.postDelayed({
                         checkAndResumeIfMicClear()
-                    }, 3000)
+                    }, 4000)
                     return
                 }
             }
 
-            // Normal restart in continuous mode
+            // Normal restart in continuous mode with backoff for timeouts/no match
             if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
+                val delay = if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) 2000L else 1000L
                 mainHandler.postDelayed({
                     if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
                         startListeningInternal()
                     }
-                }, 1000)
+                }, delay)
             }
         }
 
@@ -186,7 +192,7 @@ class SpeechRecognitionHelper(
                     if (commandAfterWakeWord.isNotBlank()) {
                         onCommandReceived(commandAfterWakeWord)
                     }
-                } else {
+                } else if (!isContinuousMode) {
                     onCommandReceived(recognizedText)
                 }
             }
@@ -196,7 +202,7 @@ class SpeechRecognitionHelper(
                     if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
                         startListeningInternal()
                     }
-                }, 500)
+                }, 1000)
             }
         }
 

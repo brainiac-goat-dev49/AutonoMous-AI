@@ -80,6 +80,23 @@ class AutonomousBackgroundService : Service() {
         }
         setupSpeechHelper()
         observeScheduler()
+        observeTtsState()
+    }
+
+    private fun observeTtsState() {
+        serviceScope.launch {
+            AutonomousApp.ttsManager.isSpeaking.collectLatest { speaking ->
+                if (speaking) {
+                    Log.d(tag, "AI is speaking aloud. Pausing background mic to prevent feedback/echo.")
+                    speechHelper?.pauseForOtherApp()
+                } else {
+                    if (AutonomousApp.preferencesManager.isWakeListenerEnabled) {
+                        Log.d(tag, "AI finished speaking. Resuming background wake listener.")
+                        startWakeListener()
+                    }
+                }
+            }
+        }
     }
 
     private fun acquireWakeLock() {
