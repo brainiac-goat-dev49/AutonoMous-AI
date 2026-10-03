@@ -43,13 +43,17 @@ class AutonomousBackgroundService : Service() {
         fun getInstance(): AutonomousBackgroundService? = instanceRef
 
         fun startService(context: Context) {
-            val intent = Intent(context, AutonomousBackgroundService::class.java).apply {
-                action = ACTION_START
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                val intent = Intent(context, AutonomousBackgroundService::class.java).apply {
+                    action = ACTION_START
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.e("AutonomousBgService", "Failed to start service: ${e.message}")
             }
         }
 
@@ -81,10 +85,20 @@ class AutonomousBackgroundService : Service() {
         acquireWakeLock()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val hasAudio = androidx.core.content.ContextCompat.checkSelfPermission(
+                    this,
+                    android.Manifest.permission.RECORD_AUDIO
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                val fgsType = if (hasAudio) {
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                }
                 startForeground(
                     NOTIFICATION_ID,
                     buildNotification("Autonomous AI Core Initializing..."),
-                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    fgsType
                 )
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
@@ -111,8 +125,14 @@ class AutonomousBackgroundService : Service() {
                     speechHelper?.pauseForOtherApp()
                 } else {
                     if (AutonomousApp.preferencesManager.isWakeListenerEnabled) {
-                        Log.d(tag, "AI finished speaking. Resuming background wake listener.")
-                        startWakeListener()
+                        val hasAudio = androidx.core.content.ContextCompat.checkSelfPermission(
+                            this@AutonomousBackgroundService,
+                            android.Manifest.permission.RECORD_AUDIO
+                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        if (hasAudio) {
+                            Log.d(tag, "AI finished speaking. Resuming background wake listener.")
+                            startWakeListener()
+                        }
                     }
                 }
             }
@@ -216,6 +236,17 @@ class AutonomousBackgroundService : Service() {
     }
 
     private fun startWakeListener() {
+        val hasAudio = androidx.core.content.ContextCompat.checkSelfPermission(
+            this,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+        if (!hasAudio) {
+            Log.w(tag, "Record audio permission not granted yet. Wake listener in standby.")
+            updateNotification("Active in background | Standby (Mic permission required)")
+            return
+        }
+
         val wakeWord = AutonomousApp.preferencesManager.wakeWord.lowercase().trim()
         val customList = mutableListOf(wakeWord)
         listOf("hey autonomous", "autonomous", "jarvis", "computer", "ai").forEach {
@@ -292,20 +323,24 @@ class AutonomousBackgroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, AutonomousApp.CHANNEL_BACKGROUND_SERVICE)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_autonomous)
             .setContentTitle("AutonoMous AI")
             .setContentText(status)
             .setOngoing(true)
             .setContentIntent(pendingOpen)
-            .addAction(R.drawable.ic_launcher_foreground, "Launch HUD", pendingOverlay)
-            .addAction(R.drawable.ic_launcher_foreground, "Toggle Voice", pendingWake)
+            .addAction(R.drawable.ic_stat_autonomous, "Launch HUD", pendingOverlay)
+            .addAction(R.drawable.ic_stat_autonomous, "Toggle Voice", pendingWake)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
 
     private fun updateNotification(status: String) {
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        manager.notify(NOTIFICATION_ID, buildNotification(status))
+        try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            manager.notify(NOTIFICATION_ID, buildNotification(status))
+        } catch (e: Exception) {
+            Log.w(tag, "Failed to update notification: ${e.message}")
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

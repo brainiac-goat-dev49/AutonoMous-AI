@@ -176,7 +176,9 @@ class MainActivity : ComponentActivity() {
         val permissionLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestMultiplePermissions()
         ) { results ->
-            // Permissions handled
+            if (AutonomousApp.preferencesManager.isBackgroundServiceEnabled) {
+                com.example.service.AutonomousBackgroundService.startService(this@MainActivity)
+            }
         }
 
         LaunchedEffect(Unit) {
@@ -185,6 +187,10 @@ class MainActivity : ComponentActivity() {
             }
             if (ungranted.isNotEmpty()) {
                 permissionLauncher.launch(ungranted.toTypedArray())
+            } else {
+                if (AutonomousApp.preferencesManager.isBackgroundServiceEnabled) {
+                    com.example.service.AutonomousBackgroundService.startService(this@MainActivity)
+                }
             }
         }
     }

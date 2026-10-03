@@ -44,7 +44,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                 )
 
                 val notification = NotificationCompat.Builder(context, AutonomousApp.CHANNEL_SCHEDULE_ALERTS)
-                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setSmallIcon(R.drawable.ic_stat_autonomous)
                     .setContentTitle("Autonomous AI: ${task?.title ?: "Scheduled Task"}")
                     .setContentText(result.text)
                     .setStyle(NotificationCompat.BigTextStyle().bigText(result.text))

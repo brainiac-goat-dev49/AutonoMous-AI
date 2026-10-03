@@ -52,10 +52,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = emptyList()
     )
 
-    private val _telemetry = MutableStateFlow(deviceActionManager.getTelemetry())
+    private val _telemetry = MutableStateFlow(deviceActionManager.createDefaultTelemetry())
     val telemetry: StateFlow<DeviceTelemetry> = _telemetry.asStateFlow()
 
-    private val _btsDiagnostic = MutableStateFlow(deviceActionManager.getBtsDiagnostic())
+    private val _btsDiagnostic = MutableStateFlow(deviceActionManager.createDefaultDiagnostic())
     val btsDiagnostic: StateFlow<DeviceBtsDiagnostic> = _btsDiagnostic.asStateFlow()
 
     val isExecuting = coreEngine.isExecuting

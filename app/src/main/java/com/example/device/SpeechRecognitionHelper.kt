@@ -149,11 +149,10 @@ class SpeechRecognitionHelper(
             _rmsDb.value = 0f
             Log.d(tag, "SpeechRecognizer error: $error")
 
-            // If mic is busy, in use by another app, or permissions changed, pause and check politely
+            // If mic is busy, in use by another app, pause and check politely
             if (error == SpeechRecognizer.ERROR_AUDIO ||
                 error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                error == SpeechRecognizer.ERROR_CLIENT ||
-                error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+                error == SpeechRecognizer.ERROR_CLIENT
             ) {
                 if (isContinuousMode && !isDestroyed) {
                     isPausedForOtherApp = true
@@ -162,6 +161,10 @@ class SpeechRecognitionHelper(
                     }, 2000)
                     return
                 }
+            } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                Log.w(tag, "Speech recognition lacks audio permission. Pausing listener.")
+                isPausedForOtherApp = true
+                return
             }
 
             // Seamless immediate restart in continuous mode for smooth live listening without retrying loops
@@ -257,6 +260,16 @@ class SpeechRecognitionHelper(
 
     private fun startListeningInternal() {
         if (isPausedForOtherApp || isDestroyed) return
+        val hasPermission = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasPermission) {
+            Log.w(tag, "Speech recognition paused: RECORD_AUDIO permission not granted.")
+            _isListening.value = false
+            return
+        }
+
         try {
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
                 Log.w(tag, "Speech recognition not available on device")
@@ -264,7 +277,7 @@ class SpeechRecognitionHelper(
             }
 
             if (speechRecognizer == null) {
-                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext).apply {
                     setRecognitionListener(recognitionListener)
                 }
             }
