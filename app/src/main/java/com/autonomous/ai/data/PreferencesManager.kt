@@ -1,0 +1,104 @@
+package com.autonomous.ai.data
+
+import android.content.Context
+import android.content.SharedPreferences
+
+class PreferencesManager(context: Context) {
+    private val prefs: SharedPreferences = context.getSharedPreferences("autonomous_ai_prefs", Context.MODE_PRIVATE)
+
+    var wakeWord: String
+        get() = prefs.getString(KEY_WAKE_WORD, DEFAULT_WAKE_WORD) ?: DEFAULT_WAKE_WORD
+        set(value) = prefs.edit().putString(KEY_WAKE_WORD, value).apply()
+
+    var aiName: String
+        get() = prefs.getString(KEY_AI_NAME, DEFAULT_AI_NAME) ?: DEFAULT_AI_NAME
+        set(value) = prefs.edit().putString(KEY_AI_NAME, value).apply()
+
+    var isBackgroundServiceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BG_SERVICE_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_BG_SERVICE_ENABLED, value).apply()
+
+    var isWakeListenerEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAKE_LISTENER_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_WAKE_LISTENER_ENABLED, value).apply()
+
+    var isOverlayHudEnabled: Boolean
+        get() = prefs.getBoolean(KEY_OVERLAY_HUD_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_OVERLAY_HUD_ENABLED, value).apply()
+
+    var isTtsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TTS_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_TTS_ENABLED, value).apply()
+
+    var ttsPitch: Float
+        get() = prefs.getFloat(KEY_TTS_PITCH, 1.0f)
+        set(value) = prefs.edit().putFloat(KEY_TTS_PITCH, value).apply()
+
+    var ttsSpeed: Float
+        get() = prefs.getFloat(KEY_TTS_SPEED, 1.0f)
+        set(value) = prefs.edit().putFloat(KEY_TTS_SPEED, value).apply()
+
+    var isThinkingModeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_THINKING_MODE, false)
+        set(value) = prefs.edit().putBoolean(KEY_THINKING_MODE, value).apply()
+
+    var isAutoActionsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_ACTIONS, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_ACTIONS, value).apply()
+
+    var customSystemPrompt: String
+        get() = prefs.getString(KEY_CUSTOM_PROMPT, "You are AutonoMous AI, an advanced autonomous device assistant and executive system agent like Jarvis. You run autonomously in the background, monitor scheduled routines, execute device actions directly, and provide concise, razor-sharp voice responses.") ?: ""
+        set(value) = prefs.edit().putString(KEY_CUSTOM_PROMPT, value).apply()
+
+    var confirmationMode: String
+        get() = prefs.getString(KEY_CONFIRMATION_MODE, MODE_AUTO) ?: MODE_AUTO
+        set(value) = prefs.edit().putString(KEY_CONFIRMATION_MODE, value).apply()
+
+    val isConfirmationManual: Boolean
+        get() = confirmationMode == MODE_MANUAL
+
+    var aiPlatform: String
+        get() = prefs.getString(KEY_AI_PLATFORM, PLATFORM_GEMINI) ?: PLATFORM_GEMINI
+        set(value) = prefs.edit().putString(KEY_AI_PLATFORM, value).apply()
+
+    var selectedModel: String
+        get() = prefs.getString(KEY_SELECTED_MODEL, DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL
+        set(value) = prefs.edit().putString(KEY_SELECTED_MODEL, value).apply()
+
+    var customApiKey: String
+        get() = prefs.getString(KEY_CUSTOM_API_KEY, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CUSTOM_API_KEY, value).apply()
+
+    var customApiEndpoint: String
+        get() = prefs.getString(KEY_CUSTOM_API_ENDPOINT, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CUSTOM_API_ENDPOINT, value).apply()
+
+    companion object {
+        const val DEFAULT_AI_NAME = "AutonoMous AI"
+        const val DEFAULT_WAKE_WORD = "hey autonomous"
+        const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+
+        const val PLATFORM_GEMINI = "GEMINI"
+        const val PLATFORM_OPENAI = "OPENAI"
+
+        const val MODE_AUTO = "AUTO"
+        const val MODE_MANUAL = "MANUAL"
+
+        private const val KEY_WAKE_WORD = "wake_word"
+        private const val KEY_AI_NAME = "ai_name"
+        private const val KEY_BG_SERVICE_ENABLED = "bg_service_enabled"
+        private const val KEY_WAKE_LISTENER_ENABLED = "wake_listener_enabled"
+        private const val KEY_OVERLAY_HUD_ENABLED = "overlay_hud_enabled"
+        private const val KEY_TTS_ENABLED = "tts_enabled"
+        private const val KEY_TTS_PITCH = "tts_pitch"
+        private const val KEY_TTS_SPEED = "tts_speed"
+        private const val KEY_THINKING_MODE = "thinking_mode"
+        private const val KEY_AUTO_ACTIONS = "auto_actions"
+        private const val KEY_CUSTOM_PROMPT = "custom_prompt"
+        private const val KEY_CONFIRMATION_MODE = "confirmation_mode"
+        private const val KEY_AI_PLATFORM = "ai_platform"
+        private const val KEY_SELECTED_MODEL = "selected_model"
+        private const val KEY_CUSTOM_API_KEY = "custom_api_key"
+        private const val KEY_CUSTOM_API_ENDPOINT = "custom_api_endpoint"
+    }
+}
