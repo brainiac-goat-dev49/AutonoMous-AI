@@ -1,4 +1,4 @@
-name: Build GrAnimation_V1 APK
+name: Build Autonomous AI APK
 
 on:
   push:
@@ -37,8 +37,10 @@ jobs:
           if [ -f debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > debug.keystore
           fi
-          mkdir -p ~/.android
-          cp debug.keystore ~/.android/debug.keystore
+          if [ -f debug.keystore ]; then
+            mkdir -p ~/.android
+            cp debug.keystore ~/.android/debug.keystore
+          fi
 
       - name: Setup Environment Variables
         run: |
@@ -57,8 +59,8 @@ jobs:
           mkdir -p release-assets
           APK_FILE=$(find app/build/outputs/apk/debug/ -name "*.apk" | head -n 1)
           if [ -n "$APK_FILE" ]; then
-            cp "$APK_FILE" release-assets/GrAnimation_V1.apk
-            echo "Successfully prepared GrAnimation_V1.apk from $APK_FILE"
+            cp "$APK_FILE" release-assets/Autonomous_AI.apk
+            echo "Successfully prepared Autonomous_AI.apk from $APK_FILE"
           else
             echo "Error: No APK found in app/build/outputs/apk/debug/"
             exit 1
@@ -69,15 +71,15 @@ jobs:
         if: always() && steps.build_apk.outcome == 'success'
         with:
           tag_name: latest
-          name: "GrAnimation Studio Latest Build (GrAnimation_V1.apk)"
+          name: "Autonomous AI Latest Build (Autonomous_AI.apk)"
           body: |
-            ### 🎨 GrAnimation Studio Android APK
-            - **Direct Download**: Download `GrAnimation_V1.apk` below directly to your phone.
+            ### 🤖 Autonomous AI Android APK
+            - **Direct Download**: Download `Autonomous_AI.apk` below directly to your phone.
             - **Commit**: `${{ github.sha }}`
             - **Build Date**: `${{ github.event.head_commit.timestamp || 'Latest' }}`
           prerelease: false
           make_latest: true
-          files: release-assets/GrAnimation_V1.apk
+          files: release-assets/Autonomous_AI.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -85,6 +87,6 @@ jobs:
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: GrAnimation_V1
-          path: release-assets/GrAnimation_V1.apk
+          name: Autonomous_AI
+          path: release-assets/Autonomous_AI.apk
           retention-days: 1
