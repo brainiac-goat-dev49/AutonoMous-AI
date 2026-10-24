@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "com.autonomous.ai"
+    namespace = "com.aistudio.autonomousai.hbcrhg"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.autonomousai.ai"
+        applicationId = "com.aistudio.autonomousai.hbcrhg"
         minSdk = 24
         targetSdk = 36
         versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 2
