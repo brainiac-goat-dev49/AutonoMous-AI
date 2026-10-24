@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "com.aistudio.autonomousai.hbcrhg"
+    namespace = "com.example"
     compileSdk = 36
 
     defaultConfig {
@@ -89,4 +89,5 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     debugImplementation(libs.androidx.ui.tooling)
+    testImplementation(libs.junit)
 }

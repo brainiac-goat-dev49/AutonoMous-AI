@@ -1,4 +1,4 @@
-package com.autonomous.ai.data
+package com.example.data
 
 import android.content.ContentValues
 import android.content.Context
@@ -18,7 +18,7 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
 
     companion object {
         private const val DATABASE_NAME = "autonomous_ai_database"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 2
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -72,6 +72,13 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        db.execSQL("DROP TABLE IF EXISTS scheduled_tasks")
+        db.execSQL("DROP TABLE IF EXISTS autonomous_logs")
+        db.execSQL("DROP TABLE IF EXISTS chat_history")
+        onCreate(db)
+    }
+
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         db.execSQL("DROP TABLE IF EXISTS scheduled_tasks")
         db.execSQL("DROP TABLE IF EXISTS autonomous_logs")
         db.execSQL("DROP TABLE IF EXISTS chat_history")

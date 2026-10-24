@@ -1,6 +1,7 @@
-package com.autonomous.ai.data
+package com.example.data
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 class AutonomousRepository(
     private val taskDao: TaskDao,
@@ -11,6 +12,10 @@ class AutonomousRepository(
     val enabledTasks: Flow<List<ScheduledTask>> = taskDao.getEnabledTasks()
     val allLogs: Flow<List<AutonomousLog>> = logDao.getAllLogs()
     val allMessages: Flow<List<ChatMessageEntity>> = chatDao.getAllMessages()
+
+    val allChatMessages: Flow<List<HudChatMessage>> = chatDao.getAllMessages().map { list ->
+        list.map { it.toHudChatMessage() }
+    }
 
     suspend fun insertTask(task: ScheduledTask): Long = taskDao.insertTask(task)
     suspend fun updateTask(task: ScheduledTask) = taskDao.updateTask(task)
@@ -25,7 +30,9 @@ class AutonomousRepository(
     fun getRecentLogs(limit: Int): Flow<List<AutonomousLog>> = logDao.getRecentLogs(limit)
 
     suspend fun insertMessage(message: ChatMessageEntity) = chatDao.insertMessage(message)
-    suspend fun deleteMessageById(id: String) = chatDao.deleteMessageById(id)
+    suspend fun insertChatMessage(msg: HudChatMessage) = chatDao.insertMessage(msg.toEntity())
+    suspend fun deleteChatMessageById(id: String) = chatDao.deleteMessageById(id)
+    suspend fun clearAllChatMessages() = chatDao.clearAllMessages()
     suspend fun clearAllMessages() = chatDao.clearAllMessages()
     fun getRecentMessages(limit: Int): Flow<List<ChatMessageEntity>> = chatDao.getRecentMessages(limit)
 }

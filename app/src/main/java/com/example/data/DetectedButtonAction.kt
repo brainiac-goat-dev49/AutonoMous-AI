@@ -1,4 +1,4 @@
-package com.autonomous.ai.data
+package com.example.data
 
 data class DetectedButtonAction(
     val id: String = "",

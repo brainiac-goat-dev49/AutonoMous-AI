@@ -41,14 +41,14 @@
     <uses-permission android:name="com.autonomousai.ai.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"/>
 
     <application
-        android:name="com.autonomous.ai.AutonomousApp"
+        android:name="com.example.AutonomousApp"
         android:theme="@style/Theme.MyApplication"
         android:label="@string/app_name"
         android:allowBackup="true"
         android:supportsRtl="true">
 
         <activity
-            android:name="com.autonomous.ai.MainActivity"
+            android:name="com.example.MainActivity"
             android:exported="true"
             android:theme="@style/Theme.MyApplication">
             <intent-filter>
