@@ -43,6 +43,10 @@ class SpeechRecognitionHelper(
     private var isPausedForOtherApp = false
     private var isDestroyed = false
 
+    private var lastHandledCommand = ""
+    private var lastHandledTime = 0L
+    private var hasHandledUtterance = false
+
     // Audio Focus listener to yield mic gracefully when other apps need audio/mic
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
@@ -124,13 +128,13 @@ class SpeechRecognitionHelper(
 
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            if (!isContinuousMode) {
-                _isListening.value = true
-            }
+            _isListening.value = true
+            hasHandledUtterance = false
         }
 
         override fun onBeginningOfSpeech() {
             _isListening.value = true
+            hasHandledUtterance = false
         }
 
         override fun onRmsChanged(rmsdB: Float) {
@@ -147,18 +151,23 @@ class SpeechRecognitionHelper(
         override fun onError(error: Int) {
             _isListening.value = false
             _rmsDb.value = 0f
-            Log.d(tag, "SpeechRecognizer error: $error")
+            Log.d(tag, "SpeechRecognizer status code: $error")
 
-            // If mic is busy, in use by another app, pause and check politely
+            // On client/busy/audio errors, recreate recognizer clean instance
             if (error == SpeechRecognizer.ERROR_AUDIO ||
                 error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
                 error == SpeechRecognizer.ERROR_CLIENT
             ) {
+                try {
+                    speechRecognizer?.destroy()
+                } catch (_: Exception) {}
+                speechRecognizer = null
+
                 if (isContinuousMode && !isDestroyed) {
                     isPausedForOtherApp = true
                     mainHandler.postDelayed({
                         checkAndResumeIfMicClear()
-                    }, 4000)
+                    }, 3000L)
                     return
                 }
             } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
@@ -167,9 +176,9 @@ class SpeechRecognitionHelper(
                 return
             }
 
-            // Normal restart in continuous mode with backoff for timeouts/no match
+            // Normal smooth restart in continuous mode without loud audio chimes
             if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
-                val delay = if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) 2000L else 1000L
+                val delay = if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) 400L else 1000L
                 mainHandler.postDelayed({
                     if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
                         startListeningInternal()
@@ -182,21 +191,30 @@ class SpeechRecognitionHelper(
             _isListening.value = false
             _rmsDb.value = 0f
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            val recognizedText = matches?.firstOrNull() ?: ""
-            _partialText.value = recognizedText
+            val recognizedText = matches?.firstOrNull()?.trim() ?: ""
 
-            if (recognizedText.isNotBlank()) {
+            if (recognizedText.isNotBlank() && !hasHandledUtterance) {
+                val now = System.currentTimeMillis()
                 val lower = recognizedText.lowercase(Locale.ROOT)
-                val matchedWakeWord = wakeWords.firstOrNull { lower.contains(it) }
 
-                if (matchedWakeWord != null) {
-                    onHotwordDetected(matchedWakeWord)
-                    val commandAfterWakeWord = lower.substringAfter(matchedWakeWord).trim()
-                    if (commandAfterWakeWord.isNotBlank()) {
-                        onCommandReceived(commandAfterWakeWord)
+                // Deduplicate identical speech command within 2.5 seconds to avoid double execution/re-printing
+                if (lower != lastHandledCommand || (now - lastHandledTime) > 2500L) {
+                    lastHandledCommand = lower
+                    lastHandledTime = now
+                    hasHandledUtterance = true
+                    _partialText.value = ""
+
+                    val matchedWakeWord = wakeWords.firstOrNull { lower.contains(it) }
+
+                    if (matchedWakeWord != null) {
+                        onHotwordDetected(matchedWakeWord)
+                        val commandAfterWakeWord = lower.substringAfter(matchedWakeWord).trim()
+                        if (commandAfterWakeWord.isNotBlank()) {
+                            onCommandReceived(commandAfterWakeWord)
+                        }
+                    } else {
+                        onCommandReceived(recognizedText)
                     }
-                } else if (!isContinuousMode) {
-                    onCommandReceived(recognizedText)
                 }
             }
 
@@ -205,19 +223,32 @@ class SpeechRecognitionHelper(
                     if (isContinuousMode && !isPausedForOtherApp && !isDestroyed) {
                         startListeningInternal()
                     }
-                }, 1000)
+                }, 400L)
             }
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
             val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            val partial = matches?.firstOrNull() ?: ""
+            val partial = matches?.firstOrNull()?.trim() ?: ""
             if (partial.isNotBlank()) {
                 _partialText.value = partial
-                val lower = partial.lowercase(Locale.ROOT)
-                val matchedWakeWord = wakeWords.firstOrNull { lower.contains(it) }
-                if (matchedWakeWord != null) {
-                    onHotwordDetected(matchedWakeWord)
+                if (!hasHandledUtterance) {
+                    val lower = partial.lowercase(Locale.ROOT)
+                    val matchedWakeWord = wakeWords.firstOrNull { lower.contains(it) }
+                    if (matchedWakeWord != null) {
+                        val commandAfter = lower.substringAfter(matchedWakeWord).trim()
+                        if (commandAfter.length > 2) {
+                            val now = System.currentTimeMillis()
+                            if (lower != lastHandledCommand || (now - lastHandledTime) > 2500L) {
+                                lastHandledCommand = lower
+                                lastHandledTime = now
+                                hasHandledUtterance = true
+                                _partialText.value = ""
+                                onHotwordDetected(matchedWakeWord)
+                                onCommandReceived(commandAfter)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -246,7 +277,7 @@ class SpeechRecognitionHelper(
             if (isContinuousMode && !isDestroyed) {
                 startListeningInternal()
             }
-        }, 600)
+        }, 300L)
     }
 
     fun startListening(continuous: Boolean = false) {
@@ -277,9 +308,15 @@ class SpeechRecognitionHelper(
             }
 
             if (speechRecognizer == null) {
-                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext).apply {
-                    setRecognitionListener(recognitionListener)
+                speechRecognizer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    SpeechRecognizer.isOnDeviceRecognitionAvailable(context.applicationContext)
+                ) {
+                    Log.d(tag, "Creating On-Device SpeechRecognizer (Silent, no ping sound)")
+                    SpeechRecognizer.createOnDeviceSpeechRecognizer(context.applicationContext)
+                } else {
+                    SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
                 }
+                speechRecognizer?.setRecognitionListener(recognitionListener)
             }
 
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -290,6 +327,10 @@ class SpeechRecognitionHelper(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra("android.speech.extra.DICTATION_MODE", true)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 8000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3000L)
             }
 
             speechRecognizer?.startListening(intent)
@@ -297,6 +338,8 @@ class SpeechRecognitionHelper(
         } catch (e: Exception) {
             Log.e(tag, "Failed to start speech recognizer: ${e.message}")
             _isListening.value = false
+            try { speechRecognizer?.destroy() } catch (_: Exception) {}
+            speechRecognizer = null
         }
     }
 

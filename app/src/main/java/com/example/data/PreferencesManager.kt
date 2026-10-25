@@ -24,6 +24,8 @@ class PreferencesManager(context: Context) {
         private const val KEY_SELECTED_MODEL = "selected_model"
         private const val KEY_CUSTOM_API_KEY = "custom_api_key"
         private const val KEY_CUSTOM_API_ENDPOINT = "custom_api_endpoint"
+        private const val KEY_TTS_ENGINE = "tts_engine"
+        private const val KEY_GEMINI_VOICE = "gemini_voice"
 
         const val DEFAULT_WAKE_WORD = "hey autonomous"
         const val DEFAULT_AI_NAME = "AutonoMous AI"
@@ -32,6 +34,9 @@ class PreferencesManager(context: Context) {
         const val PLATFORM_GEMINI = "GEMINI"
         const val PLATFORM_OPENAI = "OPENAI"
         const val DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
+        const val TTS_ENGINE_GEMINI = "GEMINI"
+        const val TTS_ENGINE_SYSTEM = "SYSTEM"
+        const val DEFAULT_GEMINI_VOICE = "Kore"
     }
 
     var wakeWord: String
@@ -57,6 +62,14 @@ class PreferencesManager(context: Context) {
     var isTtsEnabled: Boolean
         get() = prefs.getBoolean(KEY_TTS_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_TTS_ENABLED, value).apply()
+
+    var ttsEngine: String
+        get() = prefs.getString(KEY_TTS_ENGINE, TTS_ENGINE_GEMINI) ?: TTS_ENGINE_GEMINI
+        set(value) = prefs.edit().putString(KEY_TTS_ENGINE, value).apply()
+
+    var geminiVoiceName: String
+        get() = prefs.getString(KEY_GEMINI_VOICE, DEFAULT_GEMINI_VOICE) ?: DEFAULT_GEMINI_VOICE
+        set(value) = prefs.edit().putString(KEY_GEMINI_VOICE, value).apply()
 
     var ttsPitch: Float
         get() = prefs.getFloat(KEY_TTS_PITCH, 1.0f)

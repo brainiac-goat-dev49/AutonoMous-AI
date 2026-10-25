@@ -49,6 +49,80 @@ class GeminiService {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    suspend fun generateSpeechTtsAudio(text: String, voiceName: String = "Kore"): ByteArray? = withContext(Dispatchers.IO) {
+        val apiKey = BuildConfig.GEMINI_API_KEY
+        if (apiKey.isBlank() || apiKey == "MY_GEMINI_API_KEY") return@withContext null
+
+        val model = "gemini-2.5-flash-preview-tts"
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+
+        try {
+            val rootJson = JSONObject()
+
+            val contentsArray = JSONArray()
+            val contentObj = JSONObject()
+            val partsArray = JSONArray()
+            partsArray.put(JSONObject().apply {
+                put("text", "Say naturally: $text")
+            })
+            contentObj.put("parts", partsArray)
+            contentsArray.put(contentObj)
+            rootJson.put("contents", contentsArray)
+
+            val genConfig = JSONObject().apply {
+                val modalities = JSONArray()
+                modalities.put("AUDIO")
+                put("responseModalities", modalities)
+
+                val speechConfig = JSONObject().apply {
+                    val voiceConfig = JSONObject().apply {
+                        val prebuiltVoiceConfig = JSONObject().apply {
+                            put("voiceName", voiceName)
+                        }
+                        put("prebuiltVoiceConfig", prebuiltVoiceConfig)
+                    }
+                    put("voiceConfig", voiceConfig)
+                }
+                put("speechConfig", speechConfig)
+            }
+            rootJson.put("generationConfig", genConfig)
+
+            val requestBody = rootJson.toString().toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(endpoint)
+                .post(requestBody)
+                .build()
+
+            val response = client.newCall(request).execute()
+            val responseBody = response.body?.string() ?: ""
+
+            if (response.isSuccessful && responseBody.isNotBlank()) {
+                val root = JSONObject(responseBody)
+                val candidates = root.optJSONArray("candidates")
+                val firstCandidate = candidates?.optJSONObject(0)
+                val content = firstCandidate?.optJSONObject("content")
+                val parts = content?.optJSONArray("parts")
+                if (parts != null) {
+                    for (i in 0 until parts.length()) {
+                        val part = parts.optJSONObject(i)
+                        val inlineData = part?.optJSONObject("inlineData")
+                        if (inlineData != null) {
+                            val dataStr = inlineData.optString("data", "")
+                            if (dataStr.isNotBlank()) {
+                                return@withContext Base64.decode(dataStr, Base64.DEFAULT)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Log.w(tag, "Gemini TTS call failed with code ${response.code}: ${responseBody.take(150)}")
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "Gemini TTS request exception: ${e.message}")
+        }
+        return@withContext null
+    }
+
     suspend fun processAutonomousDirective(
         prompt: String,
         deviceContext: String,

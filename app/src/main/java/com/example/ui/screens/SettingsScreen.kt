@@ -122,6 +122,8 @@ fun SettingsScreen(
     var isThinkingMode by remember { mutableStateOf(prefs.isThinkingModeEnabled) }
     var isAutoActions by remember { mutableStateOf(prefs.isAutoActionsEnabled) }
     var isTtsEnabled by remember { mutableStateOf(prefs.isTtsEnabled) }
+    var ttsEngine by remember { mutableStateOf(prefs.ttsEngine) }
+    var geminiVoiceName by remember { mutableStateOf(prefs.geminiVoiceName) }
     var ttsPitch by remember { mutableFloatStateOf(prefs.ttsPitch) }
     var ttsSpeed by remember { mutableFloatStateOf(prefs.ttsSpeed) }
 
@@ -877,12 +879,12 @@ fun SettingsScreen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // 6. Text To Speech & Voice Synthesizer
+        // 6. Gemini AI Voice Synthesizer & TTS Engine
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = DarkSurface),
             shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, DarkBorder)
+            border = BorderStroke(1.dp, CyanPrimary.copy(alpha = 0.5f))
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Row(
@@ -898,11 +900,18 @@ fun SettingsScreen(
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Voice Synthesizer (TTS)",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                            color = TextPrimary
-                        )
+                        Column {
+                            Text(
+                                text = "Voice Synthesizer (TTS)",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Powered by Gemini Cloud Neural Voices & System Engine",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                color = TextSecondary
+                            )
+                        }
                     }
 
                     Switch(
@@ -918,55 +927,154 @@ fun SettingsScreen(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                if (isTtsEnabled) {
+                    Spacer(modifier = Modifier.height(14.dp))
 
-                // Pitch
-                Text(
-                    text = "Pitch: ${String.format("%.1f", ttsPitch)}x",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
-                Slider(
-                    value = ttsPitch,
-                    onValueChange = {
-                        ttsPitch = it
-                        prefs.ttsPitch = it
-                    },
-                    valueRange = 0.5f..2.0f,
-                    colors = SliderDefaults.colors(thumbColor = CyanPrimary, activeTrackColor = CyanPrimary)
-                )
+                    // TTS Engine Selection
+                    Text(
+                        text = "Voice Engine Source:",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = TextSecondary
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
 
-                // Speed
-                Text(
-                    text = "Speed: ${String.format("%.2f", ttsSpeed)}x",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
-                Slider(
-                    value = ttsSpeed,
-                    onValueChange = {
-                        ttsSpeed = it
-                        prefs.ttsSpeed = it
-                    },
-                    valueRange = 0.5f..2.0f,
-                    colors = SliderDefaults.colors(thumbColor = CyanPrimary, activeTrackColor = CyanPrimary)
-                )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = ttsEngine == PreferencesManager.TTS_ENGINE_GEMINI,
+                            onClick = {
+                                ttsEngine = PreferencesManager.TTS_ENGINE_GEMINI
+                                prefs.ttsEngine = PreferencesManager.TTS_ENGINE_GEMINI
+                            },
+                            label = { Text("Gemini Cloud Neural TTS", fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = CyanPrimary,
+                                selectedLabelColor = DarkBackground,
+                                containerColor = DarkSurfaceHighlight,
+                                labelColor = TextSecondary
+                            )
+                        )
 
-                Spacer(modifier = Modifier.height(8.dp))
+                        FilterChip(
+                            selected = ttsEngine == PreferencesManager.TTS_ENGINE_SYSTEM,
+                            onClick = {
+                                ttsEngine = PreferencesManager.TTS_ENGINE_SYSTEM
+                                prefs.ttsEngine = PreferencesManager.TTS_ENGINE_SYSTEM
+                            },
+                            label = { Text("System Offline Voice", fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = PurpleAccent,
+                                selectedLabelColor = DarkBackground,
+                                containerColor = DarkSurfaceHighlight,
+                                labelColor = TextSecondary
+                            )
+                        )
+                    }
 
-                Button(
-                    onClick = {
-                        tts.speak("AutonoMous AI voice synthesizer active and operational. All neural systems nominal.", ttsPitch, ttsSpeed)
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = DarkSurfaceHighlight,
-                        contentColor = CyanPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Test Voice Audio")
+                    if (ttsEngine == PreferencesManager.TTS_ENGINE_GEMINI) {
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Text(
+                            text = "Pick Gemini AI Voice:",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = TextSecondary
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        val geminiVoices = listOf(
+                            Triple("Puck", "Energetic Male", "⚡"),
+                            Triple("Charon", "Deep Baritone Male", "🎙️"),
+                            Triple("Kore", "Firm & Calm Female", "✨"),
+                            Triple("Fenrir", "Resonant Male", "🐺"),
+                            Triple("Aoede", "Soft & Warm Female", "🎵"),
+                            Triple("Zephyr", "Bright & Friendly Male", "🌬️"),
+                            Triple("Orpheus", "Melodic Male", "🎻"),
+                            Triple("Leda", "Clear Female", "🌟")
+                        )
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            geminiVoices.forEach { (vName, description, icon) ->
+                                val isSelected = geminiVoiceName.equals(vName, ignoreCase = true)
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = {
+                                        geminiVoiceName = vName
+                                        prefs.geminiVoiceName = vName
+                                    },
+                                    label = {
+                                        Text("$icon $vName ($description)", fontSize = 11.sp)
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = CyanPrimary,
+                                        selectedLabelColor = DarkBackground,
+                                        containerColor = DarkSurfaceHighlight,
+                                        labelColor = TextSecondary
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Pitch
+                    Text(
+                        text = "Pitch: ${String.format("%.1f", ttsPitch)}x",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Slider(
+                        value = ttsPitch,
+                        onValueChange = {
+                            ttsPitch = it
+                            prefs.ttsPitch = it
+                        },
+                        valueRange = 0.5f..2.0f,
+                        colors = SliderDefaults.colors(thumbColor = CyanPrimary, activeTrackColor = CyanPrimary)
+                    )
+
+                    // Speed
+                    Text(
+                        text = "Speed: ${String.format("%.2f", ttsSpeed)}x",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Slider(
+                        value = ttsSpeed,
+                        onValueChange = {
+                            ttsSpeed = it
+                            prefs.ttsSpeed = it
+                        },
+                        valueRange = 0.5f..2.0f,
+                        colors = SliderDefaults.colors(thumbColor = CyanPrimary, activeTrackColor = CyanPrimary)
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Button(
+                        onClick = {
+                            val sampleMsg = if (ttsEngine == PreferencesManager.TTS_ENGINE_GEMINI) {
+                                "AutonoMous AI Gemini voice $geminiVoiceName active and ready."
+                            } else {
+                                "AutonoMous AI system offline voice active and operational."
+                            }
+                            tts.speak(sampleMsg, ttsPitch, ttsSpeed)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DarkSurfaceHighlight,
+                            contentColor = CyanPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (ttsEngine == PreferencesManager.TTS_ENGINE_GEMINI) "Test $geminiVoiceName Gemini Voice" else "Test System Voice Audio")
+                    }
                 }
             }
         }

@@ -343,7 +343,6 @@ fun AutonomousEllaOverlayContent(
 ) {
     val context = LocalContext.current
     var chatInputText by remember { mutableStateOf("") }
-    var isListeningToSpeech by remember { mutableStateOf(false) }
     var isHistoryOpen by remember { mutableStateOf(false) }
     var isThoughtExpanded by remember { mutableStateOf(false) }
     var isFeedbackGiven by remember { mutableStateOf<Boolean?>(null) }
@@ -367,15 +366,13 @@ fun AutonomousEllaOverlayContent(
 
     // Interactive speech recognition helper
     var speechHelper by remember { mutableStateOf<SpeechRecognitionHelper?>(null) }
+    val helperListening by speechHelper?.isListening?.collectAsState() ?: remember { mutableStateOf(true) }
 
     DisposableEffect(Unit) {
         val helper = SpeechRecognitionHelper(
             context = AutonomousApp.instance,
-            onHotwordDetected = { _ ->
-                isListeningToSpeech = true
-            },
+            onHotwordDetected = { _ -> },
             onCommandReceived = { cmd ->
-                isListeningToSpeech = false
                 if (cmd.isNotBlank()) {
                     onExecuteCommand(cmd)
                 }
@@ -383,8 +380,20 @@ fun AutonomousEllaOverlayContent(
         )
         speechHelper = helper
 
+        // Auto-enable microphone listening immediately as soon as HUD opens!
+        helper.startListening(continuous = true)
+
         onDispose {
             helper.destroy()
+        }
+    }
+
+    // Observe TTS speaking state: pause microphone while AI speaks aloud, resume when finished
+    LaunchedEffect(isSpeaking) {
+        if (isSpeaking) {
+            speechHelper?.pauseForOtherApp()
+        } else {
+            speechHelper?.checkAndResumeIfMicClear()
         }
     }
 
@@ -618,12 +627,18 @@ fun AutonomousEllaOverlayContent(
                     OverlayBottomInputSection(
                         chatInputText = chatInputText,
                         onChatInputChange = { chatInputText = it },
-                        isListeningToSpeech = isListeningToSpeech,
+                        isListeningToSpeech = helperListening,
                         isExecuting = isExecuting,
                         gradientBorder = gradientBorder,
                         pulseGlow = pulseGlow,
                         speechHelper = speechHelper,
-                        onSpeechToggle = { isListeningToSpeech = it },
+                        onSpeechToggle = { listening ->
+                            if (listening) {
+                                speechHelper?.startListening(continuous = true)
+                            } else {
+                                speechHelper?.stopListening()
+                            }
+                        },
                         onExecuteCommand = onExecuteCommand,
                         onClearInput = { chatInputText = "" }
                     )
@@ -814,12 +829,18 @@ fun AutonomousEllaOverlayContent(
                 OverlayBottomInputSection(
                     chatInputText = chatInputText,
                     onChatInputChange = { chatInputText = it },
-                    isListeningToSpeech = isListeningToSpeech,
+                    isListeningToSpeech = helperListening,
                     isExecuting = isExecuting,
                     gradientBorder = gradientBorder,
                     pulseGlow = pulseGlow,
                     speechHelper = speechHelper,
-                    onSpeechToggle = { isListeningToSpeech = it },
+                    onSpeechToggle = { listening ->
+                        if (listening) {
+                            speechHelper?.startListening(continuous = true)
+                        } else {
+                            speechHelper?.stopListening()
+                        }
+                    },
                     onExecuteCommand = onExecuteCommand,
                     onClearInput = { chatInputText = "" }
                 )
