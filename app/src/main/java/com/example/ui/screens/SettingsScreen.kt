@@ -379,8 +379,8 @@ fun SettingsScreen(
                             aiPlatform = PreferencesManager.PLATFORM_GEMINI
                             prefs.aiPlatform = PreferencesManager.PLATFORM_GEMINI
                             if (!selectedModel.contains("gemini")) {
-                                selectedModel = "gemini-3.6-flash"
-                                prefs.selectedModel = "gemini-3.6-flash"
+                                selectedModel = PreferencesManager.DEFAULT_GEMINI_MODEL
+                                prefs.selectedModel = PreferencesManager.DEFAULT_GEMINI_MODEL
                             }
                         },
                         label = { Text("Gemini", fontSize = 11.sp) },
@@ -432,12 +432,7 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 val availableModels = when (aiPlatform) {
-                    PreferencesManager.PLATFORM_GEMINI -> listOf(
-                        "gemini-2.5-flash",
-                        "gemini-2.5-flash-lite",
-                        "gemini-2.0-flash",
-                        "gemini-3.6-flash"
-                    )
+                    PreferencesManager.PLATFORM_GEMINI -> PreferencesManager.GEMINI_MODELS
                     else -> listOf(
                         "gpt-4o",
                         "gpt-4o-mini",
@@ -455,6 +450,16 @@ fun SettingsScreen(
                             PreferencesManager.PLATFORM_OPENAI -> PurpleAccent
                             else -> CyanPrimary
                         }
+                        val labelText = when (m.lowercase()) {
+                            "gemini-helium" -> "Gemini Helium (New)"
+                            "gemini-neon" -> "Gemini Neon • Paid"
+                            "gemini-hydrogen" -> "Gemini Hydrogen"
+                            "gemini-carbon" -> "Gemini Carbon • Paid"
+                            "gemini-3.5-flash-lite" -> "Gemini 3.5 Flash Lite"
+                            "gemini-flash-latest" -> "Gemini Flash Latest"
+                            "gemini-flash-lite-latest" -> "Gemini Flash-Lite Latest"
+                            else -> m
+                        }
                         FilterChip(
                             selected = isSelected,
                             onClick = {
@@ -462,7 +467,7 @@ fun SettingsScreen(
                                 prefs.selectedModel = m
                             },
                             label = {
-                                Text(m, fontSize = 11.sp)
+                                Text(labelText, fontSize = 11.sp)
                             },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = chipColor,

@@ -95,11 +95,15 @@ class AutonomousAccessibilityService : AccessibilityService() {
         return results
     }
 
-    private fun traverseNodes(node: AccessibilityNodeInfo?, list: MutableList<ScreenElementNode>) {
-        if (node == null) return
+    private fun traverseNodes(
+        node: AccessibilityNodeInfo?,
+        list: MutableList<ScreenElementNode>,
+        depth: Int = 0
+    ) {
+        if (node == null || depth > 28 || list.size >= 300) return
 
-        val text = node.text?.toString() ?: ""
-        val desc = node.contentDescription?.toString() ?: ""
+        val text = node.text?.toString()?.trim() ?: ""
+        val desc = node.contentDescription?.toString()?.trim() ?: ""
         val cls = node.className?.toString() ?: ""
         val viewId = node.viewIdResourceName ?: ""
         val isClickable = node.isClickable
@@ -108,8 +112,9 @@ class AutonomousAccessibilityService : AccessibilityService() {
 
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
+        val isVisible = bounds.width() > 0 && bounds.height() > 0
 
-        if (text.isNotBlank() || desc.isNotBlank() || isClickable || isEditable || isScrollable) {
+        if (isVisible && (text.isNotBlank() || desc.isNotBlank() || isClickable || isEditable || isScrollable)) {
             list.add(
                 ScreenElementNode(
                     text = text,
@@ -125,7 +130,19 @@ class AutonomousAccessibilityService : AccessibilityService() {
         }
 
         for (i in 0 until node.childCount) {
-            traverseNodes(node.getChild(i), list)
+            if (list.size >= 300) break
+            traverseNodes(node.getChild(i), list, depth + 1)
+        }
+    }
+
+    fun hasTextOnScreen(query: String): Boolean {
+        val rootNode = getApplicationRootNode() ?: return false
+        val nodes = mutableListOf<ScreenElementNode>()
+        traverseNodes(rootNode, nodes)
+        val q = query.trim()
+        return nodes.any {
+            it.text.contains(q, ignoreCase = true) ||
+                it.contentDescription.contains(q, ignoreCase = true)
         }
     }
 
@@ -165,34 +182,45 @@ class AutonomousAccessibilityService : AccessibilityService() {
         val nodes = mutableListOf<ScreenElementNode>()
         traverseNodes(rootNode, nodes)
 
-        val activePkg = _currentActivePackage.value
-        val editableFields = nodes.filter { it.isEditable || it.className.contains("EditText", ignoreCase = true) }
-        val clickableButtons = nodes.filter { it.isClickable && (it.text.isNotBlank() || it.contentDescription.isNotBlank()) }
-        val textHeaders = nodes.filter { it.text.isNotBlank() && !it.isEditable }.take(10)
+        val activePkg = rootNode.packageName?.toString()?.takeIf { it.isNotBlank() }
+            ?: _currentActivePackage.value
+        val editableFields = nodes.filter {
+            it.isEditable || it.className.contains("EditText", ignoreCase = true)
+        }.take(10)
+        val clickableButtons = nodes.filter {
+            it.isClickable && (it.text.isNotBlank() || it.contentDescription.isNotBlank() || it.viewId.isNotBlank())
+        }.distinctBy {
+            (it.text.ifBlank { it.contentDescription }).lowercase() + "@${it.bounds.centerX() / 40},${it.bounds.centerY() / 40}"
+        }.take(35)
+        val textItems = nodes.filter {
+            (it.text.isNotBlank() || it.contentDescription.isNotBlank()) && !it.isEditable && !it.isClickable
+        }.map { it.text.ifBlank { it.contentDescription }.take(120) }
+            .distinct()
+            .take(30)
 
         val sb = StringBuilder()
-        sb.append("Current App: $activePkg\n")
+        sb.append("Current App Package: $activePkg\n")
 
         if (editableFields.isNotEmpty()) {
-            sb.append("Editable Fields:\n")
+            sb.append("Editable Input Fields:\n")
             editableFields.forEach {
-                val label = it.text.ifBlank { it.contentDescription }.ifBlank { it.viewId }
-                sb.append("- Input field: \"$label\"\n")
+                val label = it.text.ifBlank { it.contentDescription }.ifBlank { it.viewId.substringAfterLast("/") }.ifBlank { "text_input" }
+                sb.append("- Input \"$label\" @(${it.bounds.centerX()},${it.bounds.centerY()})\n")
             }
         }
 
         if (clickableButtons.isNotEmpty()) {
             sb.append("Clickable Elements:\n")
             clickableButtons.forEach {
-                val label = it.text.ifBlank { it.contentDescription }.ifBlank { it.viewId }
-                sb.append("- Button: \"$label\"\n")
+                val label = it.text.ifBlank { it.contentDescription }.ifBlank { it.viewId.substringAfterLast("/") }.take(90)
+                sb.append("- [${label}] @(${it.bounds.centerX()},${it.bounds.centerY()})\n")
             }
         }
 
-        if (textHeaders.isNotEmpty()) {
+        if (textItems.isNotEmpty()) {
             sb.append("Visible Texts:\n")
-            textHeaders.forEach {
-                sb.append("- \"${it.text}\"\n")
+            textItems.forEach {
+                sb.append("- \"$it\"\n")
             }
         }
 
@@ -274,18 +302,24 @@ class AutonomousAccessibilityService : AccessibilityService() {
             }
 
             if (submitAfter) {
-                // Look for Send / Search / Submit buttons
-                findClickableNode(root, "send")?.let { performClickOnNodeOrParent(it) }
-                    ?: findClickableNode(root, "search")?.let { performClickOnNodeOrParent(it) }
-                    ?: findClickableNode(root, "submit")?.let { performClickOnNodeOrParent(it) }
-                    ?: findClickableNode(root, "go")?.let { performClickOnNodeOrParent(it) }
+                // Look for Send / Post / Comment / Reply / Search / Submit buttons first
+                val clickedSubmit = findClickableNode(root, "send")?.let { performClickOnNodeOrParent(it) } == true ||
+                    findClickableNode(root, "post")?.let { performClickOnNodeOrParent(it) } == true ||
+                    findClickableNode(root, "comment")?.let { performClickOnNodeOrParent(it) } == true ||
+                    findClickableNode(root, "reply")?.let { performClickOnNodeOrParent(it) } == true ||
+                    findClickableNode(root, "search")?.let { performClickOnNodeOrParent(it) } == true ||
+                    findClickableNode(root, "submit")?.let { performClickOnNodeOrParent(it) } == true ||
+                    findClickableNode(root, "go")?.let { performClickOnNodeOrParent(it) } == true
+                if (!clickedSubmit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }
             }
 
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 AutonomousOverlayService.getInstance()?.setOverlayPassthrough(false)
             }, 350)
 
-            return true
+            return result
         }
 
         AutonomousOverlayService.getInstance()?.setOverlayPassthrough(false)
@@ -309,13 +343,18 @@ class AutonomousAccessibilityService : AccessibilityService() {
 
     fun submitOrSend(): Boolean {
         val root = getApplicationRootNode() ?: return false
-        val sendNode = findClickableNode(root, "send")
-            ?: findClickableNode(root, "search")
-            ?: findClickableNode(root, "submit")
-            ?: findClickableNode(root, "enter")
-            ?: findClickableNode(root, "done")
-        if (sendNode != null) {
-            return performClickOnNodeOrParent(sendNode)
+        val sendCandidates = listOf("send", "post", "comment", "reply", "search", "submit", "enter", "done", "go")
+        for (candidate in sendCandidates) {
+            val node = findClickableNode(root, candidate)
+            if (node != null && performClickOnNodeOrParent(node)) {
+                return true
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableNode(root)
+            if (focused != null) {
+                return focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }
         }
         return false
     }

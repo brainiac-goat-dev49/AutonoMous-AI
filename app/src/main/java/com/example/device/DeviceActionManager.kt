@@ -540,6 +540,19 @@ class DeviceActionManager(private val context: Context) {
                         } catch (_: Exception) {}
                         match = installedApps.firstOrNull { it.packageName.contains("contact") }
                     }
+                    cleanQuery.contains("whatsapp") -> {
+                        match = installedApps.firstOrNull { it.packageName == "com.whatsapp" }
+                            ?: installedApps.firstOrNull { it.packageName == "com.whatsapp.w4b" }
+                            ?: installedApps.firstOrNull { it.appName.contains("whatsapp", ignoreCase = true) }
+                    }
+                    cleanQuery.contains("facebook") || cleanQuery == "fb" -> {
+                        match = installedApps.firstOrNull { it.packageName == "com.facebook.katana" }
+                            ?: installedApps.firstOrNull { it.packageName == "com.facebook.lite" }
+                            ?: installedApps.firstOrNull { it.appName.contains("facebook", ignoreCase = true) }
+                    }
+                    cleanQuery.contains("instagram") || cleanQuery == "ig" -> {
+                        match = installedApps.firstOrNull { it.packageName.contains("instagram") }
+                    }
                     cleanQuery.contains("setting") -> {
                         openSystemSettings("general")
                         return "Opened Settings"
@@ -640,7 +653,7 @@ class DeviceActionManager(private val context: Context) {
     fun setAlarmOrTimer(minutesFromNow: Int, message: String): String {
         return try {
             val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                putExtra(AlarmClock.EXTRA_LENGTH, minutesFromNow * 60)
+                putExtra(AlarmClock.EXTRA_LENGTH, (minutesFromNow.coerceAtLeast(1)) * 60)
                 putExtra(AlarmClock.EXTRA_MESSAGE, message)
                 putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -653,6 +666,112 @@ class DeviceActionManager(private val context: Context) {
             }
         } catch (e: Exception) {
             "Failed to set system timer: ${e.message}"
+        }
+    }
+
+    fun setClockAlarm(hour24: Int, minute: Int, message: String = "Alarm", skipUi: Boolean = true): String {
+        val h = hour24.coerceIn(0, 23)
+        val m = minute.coerceIn(0, 59)
+        val formattedTime = String.format(
+            Locale.getDefault(),
+            "%d:%02d %s",
+            when {
+                h == 0 -> 12
+                h > 12 -> h - 12
+                else -> h
+            },
+            m,
+            if (h >= 12) "PM" else "AM"
+        )
+        return try {
+            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_HOUR, h)
+                putExtra(AlarmClock.EXTRA_MINUTES, m)
+                putExtra(AlarmClock.EXTRA_MESSAGE, message)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (intent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(intent)
+                "Set alarm for $formattedTime ($message)"
+            } else {
+                // Fallback without SKIP_UI in case Clock app prefers showing UI
+                val fallback = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                    putExtra(AlarmClock.EXTRA_HOUR, h)
+                    putExtra(AlarmClock.EXTRA_MINUTES, m)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, message)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(fallback)
+                "Opened Clock to set alarm for $formattedTime ($message)"
+            }
+        } catch (e: Exception) {
+            "Failed to set alarm for $formattedTime: ${e.message}"
+        }
+    }
+
+    fun openWhatsAppMessage(contactOrPhone: String, message: String): String {
+        val trimmed = contactOrPhone.trim()
+        val resolvedPhone = if (trimmed.count { it.isDigit() } >= 6) {
+            trimmed.filter { it.isDigit() }
+        } else {
+            val match = contactsHelper.searchContacts(trimmed, limit = 1).firstOrNull()
+            match?.phoneNumber?.filter { it.isDigit() } ?: ""
+        }
+
+        val pm = context.packageManager
+        val waPkg = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull { pkg ->
+            try {
+                pm.getPackageInfo(pkg, 0)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        return try {
+            if (resolvedPhone.isNotBlank()) {
+                val encodedMsg = URLEncoder.encode(message, "UTF-8")
+                val uri = Uri.parse("https://api.whatsapp.com/send?phone=$resolvedPhone&text=$encodedMsg")
+                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    if (waPkg != null) setPackage(waPkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                "Opened WhatsApp chat for '$contactOrPhone' with message prefilled. Tap Send (or let AI tap Send) to deliver."
+            } else {
+                // Fallback: launch WhatsApp so AI can search the contact directly on screen
+                val launchRes = launchAppByName("WhatsApp")
+                "Could not find phone number for '$contactOrPhone' in contacts. $launchRes so AI can search and message '$contactOrPhone' on screen."
+            }
+        } catch (e: Exception) {
+            "Failed to open WhatsApp chat: ${e.message}"
+        }
+    }
+
+    fun isInPhoneCall(): Boolean {
+        return try {
+            val am = audioManager ?: return false
+            am.mode == AudioManager.MODE_IN_CALL ||
+                am.mode == AudioManager.MODE_IN_COMMUNICATION ||
+                am.mode == AudioManager.MODE_RINGTONE ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    am.mode == AudioManager.MODE_CALL_SCREENING)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getCurrentCallModeName(): String {
+        return try {
+            when (audioManager?.mode) {
+                AudioManager.MODE_IN_CALL -> "IN_CALL"
+                AudioManager.MODE_IN_COMMUNICATION -> "IN_VOIP_CALL"
+                AudioManager.MODE_RINGTONE -> "RINGING"
+                else -> "IDLE"
+            }
+        } catch (_: Exception) {
+            "IDLE"
         }
     }
 
@@ -892,18 +1011,22 @@ class DeviceActionManager(private val context: Context) {
         val contacts = contactsHelper.searchContacts(query, limit = 1)
         if (contacts.isNotEmpty()) {
             val contact = contacts.first()
-            val dialed = contactsHelper.openDialer(contact.phoneNumber)
-            return if (dialed) "Opening phone dialer for ${contact.name} (${contact.phoneNumber})"
-            else "Failed to open dialer for ${contact.name}"
+            val (ok, msg) = contactsHelper.placeCall(contact.phoneNumber)
+            return if (ok) "Calling ${contact.name} (${contact.phoneNumber}) — $msg"
+            else "Failed to call ${contact.name}: $msg"
         }
 
         // Check if query itself is a phone number
-        if (query.any { it.isDigit() }) {
-            val dialed = contactsHelper.openDialer(query)
-            return if (dialed) "Opening dialer for $query" else "Failed to open dialer"
+        if (query.count { it.isDigit() } >= 3) {
+            val (ok, msg) = contactsHelper.placeCall(query)
+            return if (ok) msg else "Failed to call $query: $msg"
         }
 
-        return "Could not find contact matching \"$query\"."
+        return if (!contactsHelper.hasContactsPermission()) {
+            "Contacts permission not granted. Please grant Contacts permission so I can call \"$query\"."
+        } else {
+            "Could not find contact matching \"$query\"."
+        }
     }
 
     fun createDefaultTelemetry(): DeviceTelemetry {

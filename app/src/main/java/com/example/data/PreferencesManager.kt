@@ -33,11 +33,31 @@ class PreferencesManager(context: Context) {
         const val MODE_MANUAL = "MANUAL"
         const val PLATFORM_GEMINI = "GEMINI"
         const val PLATFORM_OPENAI = "OPENAI"
-        const val DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
+        const val DEFAULT_GEMINI_MODEL = "gemini-helium"
+        val GEMINI_MODELS = listOf(
+            "gemini-helium",
+            "gemini-neon",
+            "gemini-hydrogen",
+            "gemini-carbon",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-latest",
+            "gemini-flash-lite-latest"
+        )
         const val TTS_ENGINE_GEMINI = "GEMINI"
         const val TTS_ENGINE_OFFLINE_NEURAL = "OFFLINE_NEURAL"
         const val TTS_ENGINE_SYSTEM = "SYSTEM"
         const val DEFAULT_GEMINI_VOICE = "Kore"
+
+        fun modelDisplayName(modelId: String): String = when (modelId.lowercase()) {
+            "gemini-helium" -> "Gemini Helium"
+            "gemini-neon" -> "Gemini Neon"
+            "gemini-hydrogen" -> "Gemini Hydrogen"
+            "gemini-carbon" -> "Gemini Carbon"
+            "gemini-3.5-flash-lite" -> "Gemini 3.5 Flash Lite"
+            "gemini-flash-latest" -> "Gemini Flash Latest"
+            "gemini-flash-lite-latest" -> "Gemini Flash-Lite Latest"
+            else -> modelId
+        }
     }
 
     var wakeWord: String
@@ -110,7 +130,16 @@ class PreferencesManager(context: Context) {
         set(value) = prefs.edit().putString(KEY_AI_PLATFORM, value).apply()
 
     var selectedModel: String
-        get() = prefs.getString(KEY_SELECTED_MODEL, DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL
+        get() {
+            val saved = prefs.getString(KEY_SELECTED_MODEL, DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL
+            // Auto-migrate retired Gemini model IDs to the new default
+            return if (saved.startsWith("gemini-", ignoreCase = true) && GEMINI_MODELS.none { it.equals(saved, ignoreCase = true) }) {
+                prefs.edit().putString(KEY_SELECTED_MODEL, DEFAULT_GEMINI_MODEL).apply()
+                DEFAULT_GEMINI_MODEL
+            } else {
+                saved
+            }
+        }
         set(value) = prefs.edit().putString(KEY_SELECTED_MODEL, value).apply()
 
     var customApiKey: String

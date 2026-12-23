@@ -90,6 +90,13 @@ class ContactsHelper(private val context: Context) {
         return contactsList
     }
 
+    fun hasCallPhonePermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     fun openDialer(phoneNumber: String): Boolean {
         return try {
             val sanitized = phoneNumber.filter { it.isDigit() || it == '+' || it == '*' || it == '#' }
@@ -102,6 +109,32 @@ class ContactsHelper(private val context: Context) {
         } catch (e: Exception) {
             Log.e(tag, "Error opening dialer: ${e.message}")
             false
+        }
+    }
+
+    fun placeCall(phoneNumber: String): Pair<Boolean, String> {
+        val sanitized = phoneNumber.filter { it.isDigit() || it == '+' || it == '*' || it == '#' }
+        if (sanitized.isBlank()) return Pair(false, "Invalid phone number")
+        return if (hasCallPhonePermission()) {
+            try {
+                val callIntent = Intent(Intent.ACTION_CALL).apply {
+                    data = Uri.parse("tel:$sanitized")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(callIntent)
+                Pair(true, "Placed direct call to $sanitized")
+            } catch (e: SecurityException) {
+                Log.w(tag, "CALL_PHONE denied at runtime, falling back to dialer: ${e.message}")
+                val dialed = openDialer(sanitized)
+                Pair(dialed, if (dialed) "Opened dialer for $sanitized (grant Phone permission for instant calling)" else "Failed to dial $sanitized")
+            } catch (e: Exception) {
+                Log.e(tag, "Direct call failed, falling back to dialer: ${e.message}")
+                val dialed = openDialer(sanitized)
+                Pair(dialed, if (dialed) "Opened dialer for $sanitized" else "Failed to call $sanitized")
+            }
+        } else {
+            val dialed = openDialer(sanitized)
+            Pair(dialed, if (dialed) "Opened dialer for $sanitized (grant Phone permission for auto-calling)" else "Failed to open dialer")
         }
     }
 }

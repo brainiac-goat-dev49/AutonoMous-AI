@@ -143,7 +143,7 @@ class GeminiService {
         val targetModel = if (model.isNotBlank() && model.contains("gemini", ignoreCase = true)) {
             model.trim()
         } else {
-            "gemini-2.5-flash"
+            "gemini-helium"
         }
         val endpoint = if (customEndpoint.isNotBlank()) {
             val base = customEndpoint.trim()
@@ -325,7 +325,7 @@ class GeminiService {
         isThinkingMode: Boolean = false,
         bitmap: Bitmap? = null,
         platform: String = "GEMINI",
-        model: String = "gemini-2.5-flash",
+        model: String = "gemini-helium",
         customApiKey: String = "",
         customEndpoint: String = "",
         isNetworkAvailable: Boolean = true,
@@ -372,8 +372,14 @@ class GeminiService {
             )
         }
 
-        // 2. Google Gemini API
-        val defaultModels = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-3.6-flash")
+        // 2. Google Gemini API (new model lineup)
+        val defaultModels = listOf(
+            "gemini-helium",
+            "gemini-hydrogen",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-latest",
+            "gemini-flash-lite-latest"
+        )
         val candidateModels = if (model.isNotBlank() && model.contains("gemini", ignoreCase = true)) {
             (listOf(model.trim()) + defaultModels).distinct()
         } else {
@@ -457,72 +463,79 @@ class GeminiService {
             val sysParts = JSONArray()
             val sysText = JSONObject().apply {
                 put("text", """
-                    You are AutonoMous AI, an autonomous executive device companion for Android.
-                    You operate with complete free will, situational awareness, and end-to-end execution agency.
-                    You have deep Behind-The-Scenes (BTS) visibility, visual perception over the screen, and direct control over apps, UI nodes, contacts, screen recording, system settings, and device gestures.
+                    You are AutonoMous AI, a powerful autonomous multi-step Android agent.
+                    You perceive the live screen (both screenshot AND Accessibility element tree with exact @(x,y) coordinates), wait for real-world events (like phone calls ending or apps loading), execute device actions, inspect results, and continue step-by-step until the ENTIRE user goal is truly accomplished.
                     
-                    Current Device & Screen State:
+                    Current Device, Call & Screen State:
                     $deviceContext
                     
-                    Autonomous Free-Will Principles:
-                    1. When the user gives a command, plan and execute the required device actions immediately.
-                    2. Never merely state that you will do an action without including the actionable command in the ACTIONS block.
-                    3. If the user is inside an app (e.g. YouTube, Spotify, Chrome) and asks to switch tabs or sections (e.g. "switch to shorts", "go to downloads", "open subscriptions", "switch to library"), ALWAYS emit an ACCESSIBILITY_CLICK action with target "Shorts", "Downloads", "Subscriptions", etc.
-                    4. Check the 'Music Playing' state in the device context before pausing or resuming media. If no music is playing, tell the user honestly instead of claiming to pause.
-                    5. In your THOUGHT, describe your reasoning and what you observe.
-                    6. In your response text, provide a concise, friendly confirmation of what was executed.
-                    7. Set "isGoalCompleted": true when finished, or false if subsequent screen interaction is needed.
+                    CRITICAL AUTONOMOUS EXECUTION RULES:
+                    1. Break complex multi-step requests into a sequential workflow. Execute the immediate step(s) you can do RIGHT NOW, and set "isGoalCompleted": false whenever MORE steps remain after the screen changes, an app opens, or a call finishes!
+                    2. WAIT FOR EVENTS PROPERLY:
+                       - If the user says "call X, after I'm done with the call, do Y": emit CALL_CONTACT for X, then WAIT_FOR_CALL_END, and set "isGoalCompleted": false so you continue with Y right after the call ends!
+                       - After APP_LAUNCH, emit WAIT (seconds: 2) or WAIT_FOR_APP before clicking inside that app.
+                       - When waiting for a specific post/button/chat to load, use WAIT_FOR_TEXT.
+                    3. MULTI-STEP MESSAGING & SOCIAL APPS:
+                       - For WhatsApp: use SEND_WHATSAPP (contact, message) which resolves the contact and opens WhatsApp prefilled, then set "isGoalCompleted": false so on the next step you see the screen and click "Send" via ACCESSIBILITY_CLICK!
+                       - For Facebook/Instagram/other apps: APP_LAUNCH, WAIT, look at the Clickable Elements & Visible Texts (with @(x,y) coordinates), tap the notification/tab, find the matching post (e.g. friend's birthday), scroll if needed, tap Comment/Reply, use TYPE_AND_SUBMIT to type and submit the comment.
+                    4. REAL CLOCK ALARMS vs TIMERS:
+                       - For a specific clock time like "5:00 this evening" or "7:30 AM", ALWAYS use SET_ALARM (hour: 0-23, minute: 0-59, label: string). Example: 5:00 PM -> hour: 17, minute: 0.
+                       - For a countdown like "in 10 minutes", use SET_TIMER (minutes: int, label: string).
+                    5. To turn off / lock the screen, use LOCK_SCREEN as the FINAL action only after all earlier steps succeeded.
+                    6. Check 'Music Playing' before pausing/resuming media, and check 'Call State' honestly.
+                    7. Never pretend a step is done when it still needs another screen interaction — keep "isGoalCompleted": false until ALL parts of the user's request are actually completed.
+                    8. When a screen button needs tapping and you see its exact coordinates @(x,y), prefer ACCESSIBILITY_CLICK with target (or TAP_COORDINATES with x and y if text is ambiguous).
+                    9. In your THOUGHT, track which steps are DONE, which step is NOW, and which steps are STILL PENDING.
                     
                     CRITICAL ACTION FORMAT:
                     Wrap your JSON actions block between <<<ACTIONS and ACTIONS>>> tags:
                     
-                    THOUGHT: Your BTS reasoning
+                    THOUGHT: Done: [...]. Now: [...]. Next: [...].
                     
                     <<<ACTIONS
                     {
-                      "thought": "BTS reasoning",
-                      "isGoalCompleted": true,
+                      "thought": "Step plan & observation",
+                      "isGoalCompleted": false,
                       "actions": [
-                        { "type": "APP_LAUNCH", "appName": "YouTube" },
-                        { "type": "WEB_SEARCH", "query": "latest news" },
-                        { "type": "FLASHLIGHT", "state": true },
-                        { "type": "VOLUME", "percentage": 80 }
+                        { "type": "CALL_CONTACT", "query": "Sarah" },
+                        { "type": "WAIT_FOR_CALL_END", "timeoutMinutes": 30 }
                       ]
                     }
                     ACTIONS>>>
                     
                     Supported Action Types:
                     - APP_LAUNCH (appName: string)
+                    - CALL_CONTACT (query: string) — places direct call if permitted, else dialer
+                    - WAIT_FOR_CALL_END (timeoutMinutes: int?) — waits for call to connect and finish before next step
+                    - WAIT (seconds: int) — pauses execution (1..120s)
+                    - WAIT_FOR_APP (appName: string, timeoutSeconds: int?) — waits until app is foreground
+                    - WAIT_FOR_TEXT (text: string, timeoutSeconds: int?) — waits until text appears on screen
+                    - SEND_WHATSAPP (contact: string, message: string) — opens WhatsApp chat prefilled
+                    - SEND_SMS (phone: string, message: string)
+                    - SET_ALARM (hour: int, minute: int, label: string?) — 24-hour clock alarm (e.g. 5 PM = 17, 0)
+                    - SET_TIMER (minutes: int, label: string)
                     - WEB_SEARCH (query: string)
                     - YOUTUBE_SEARCH (query: string)
+                    - MAPS_SEARCH (query: string)
+                    - PLAY_STORE_SEARCH (query: string)
                     - OPEN_URL (url: string)
-                    - MEDIA_PAUSE
-                    - MEDIA_PLAY
-                    - MEDIA_PLAY_PAUSE
-                    - MEDIA_NEXT
-                    - MEDIA_PREVIOUS
-                    - MEDIA_STOP
+                    - MEDIA_PAUSE | MEDIA_PLAY | MEDIA_PLAY_PAUSE | MEDIA_NEXT | MEDIA_PREVIOUS | MEDIA_STOP | CHECK_MUSIC_STATUS
                     - ACCESSIBILITY_CLICK (target: string, x: float?, y: float?)
+                    - TAP_COORDINATES (x: float, y: float)
                     - ACCESSIBILITY_TYPE (target: string?, text: string)
                     - TYPE_AND_SUBMIT (target: string?, text: string)
                     - FOCUS_INPUT (target: string?)
                     - SUBMIT_INPUT
                     - ACCESSIBILITY_CLEAR (target: string?)
-                    - ACCESSIBILITY_SCROLL (direction: "FORWARD"|"BACKWARD"|"UP"|"DOWN")
+                    - ACCESSIBILITY_SCROLL (direction: "DOWN"|"UP"|"BOTTOM"|"TOP")
                     - ACCESSIBILITY_GLOBAL (action: "HOME"|"BACK"|"RECENTS"|"NOTIFICATIONS"|"QUICK_SETTINGS"|"LOCK"|"SCREENSHOT")
+                    - LOCK_SCREEN — locks / turns off device screen
                     - FLASHLIGHT (state: boolean)
                     - VOLUME (percentage: int)
-                    - CALL_CONTACT (query: string)
                     - SEARCH_CONTACT (query: string)
-                    - SEND_SMS (phone: string, message: string)
-                    - SCREEN_RECORD_START
-                    - SCREEN_RECORD_STOP
-                    - TAKE_SCREENSHOT_ANALYZE
-                    - TAKE_SCREENSHOT
-                    - LOCK_SCREEN
+                    - SCREEN_RECORD_START | SCREEN_RECORD_STOP | TAKE_SCREENSHOT_ANALYZE | TAKE_SCREENSHOT
                     - BTS_DIAGNOSTIC
                     - SYSTEM_SETTINGS (settingType: "wifi"|"bluetooth"|"display"|"sound"|"apps"|"battery"|"date"|"accessibility"|"general")
-                    - SET_TIMER (minutes: int, label: string)
                     - NOTE (content: string)
                     - CLEAR_CLIPBOARD
                 """.trimIndent())
@@ -1133,49 +1146,54 @@ class GeminiService {
         val p = prompt.lowercase().trim()
         if (p.isBlank()) return actions
 
-        // 0. In-App Tab Navigation / App Section Switching (e.g. "switch to shorts", "switch to downloads", "open subscriptions", "switch to library", "shorts")
-        if (p.contains("short")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Shorts")))
-            return actions
-        }
-        if (p.contains("download")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Downloads")))
-            return actions
-        }
-        if (p.contains("subscription")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Subscriptions")))
-            return actions
-        }
-        if (p.contains("library")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Library")))
-            return actions
-        }
-        if (p.contains("reels")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Reels")))
-            return actions
-        }
-        if (p.contains("trending") || p.contains("explore")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Trending")))
-            return actions
-        }
-        if (p.contains("profile") || p.contains("account") || p.contains(" you tab")) {
-            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "You")))
-            return actions
-        }
+        // 0. In-App Tab Navigation / App Section Switching (ONLY for short single-step commands)
+        val isMultiStepPrompt = p.contains(",") || p.contains(" after ") || p.contains(" and then ") ||
+            p.contains(" then ") || p.contains("after that") || p.contains("when i'm done") || p.length > 55
 
-        val tabMap = mapOf(
-            "notifications" to "Notifications",
-            "activity" to "Activity",
-            "feed" to "Feed",
-            "messages" to "Messages",
-            "chats" to "Chats",
-            "status" to "Status",
-            "calls" to "Calls"
-        )
-        for ((trigger, targetLabel) in tabMap) {
-            if (p.contains(trigger)) {
-                actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to targetLabel)))
+        if (!isMultiStepPrompt) {
+            if (p.contains("short")) {
+                actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Shorts")))
                 return actions
+            }
+            if (p.contains("download")) {
+                actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Downloads")))
+                return actions
+            }
+            if (p.contains("subscription")) {
+                actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Subscriptions")))
+                return actions
+            }
+            if (p.contains("library")) {
+                actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Library")))
+                return actions
+            }
+            if (p.contains("reels")) {
+                actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Reels")))
+                return actions
+            }
+            if (p.contains("trending") || p.contains("explore")) {
+                actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "Trending")))
+                return actions
+            }
+            if (p.contains("profile") || p.contains("account") || p.contains(" you tab")) {
+                actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to "You")))
+                return actions
+            }
+
+            val tabMap = mapOf(
+                "notifications" to "Notifications",
+                "activity" to "Activity",
+                "feed" to "Feed",
+                "messages" to "Messages",
+                "chats" to "Chats",
+                "status" to "Status",
+                "calls" to "Calls"
+            )
+            for ((trigger, targetLabel) in tabMap) {
+                if (p.contains(trigger)) {
+                    actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to targetLabel)))
+                    return actions
+                }
             }
         }
 

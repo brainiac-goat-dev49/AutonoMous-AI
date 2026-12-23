@@ -49,8 +49,16 @@ class AutonomousCoreEngine(
     private val _currentStepNumber = MutableStateFlow(0)
     val currentStepNumber: StateFlow<Int> = _currentStepNumber.asStateFlow()
 
-    private val _maxStepCount = MutableStateFlow(5)
+    private val _maxStepCount = MutableStateFlow(40)
     val maxStepCount: StateFlow<Int> = _maxStepCount.asStateFlow()
+
+    @Volatile
+    private var cancelRequested = false
+
+    fun cancelExecution() {
+        cancelRequested = true
+        _currentStatusMessage.value = "Stopping autonomous execution..."
+    }
 
     private val _liveThinkingStream = MutableStateFlow("")
     val liveThinkingStream: StateFlow<String> = _liveThinkingStream.asStateFlow()
@@ -156,6 +164,7 @@ class AutonomousCoreEngine(
         )
         repository.insertChatMessage(userMsg)
 
+        cancelRequested = false
         _isExecuting.value = true
         _isAutonomousLoopRunning.value = true
         _currentStatusMessage.value = "Understanding your request & planning actions..."
@@ -169,11 +178,11 @@ class AutonomousCoreEngine(
         var currentBitmap = bitmap
         var lastDetectedButtons = emptyList<DetectedButtonAction>()
 
-        // Free full will loop: runs as many iterations as needed until goal is completed
-        val maxSafetyIterations = 20
+        // Full multi-step autonomous loop: runs until goal completes, max steps hit, or user cancels
+        val maxSafetyIterations = 40
         var iteration = 0
 
-        while (iteration < maxSafetyIterations) {
+        while (iteration < maxSafetyIterations && !cancelRequested) {
             iteration++
             _currentStepNumber.value = iteration
             _currentStatusMessage.value = if (iteration == 1) {
@@ -210,8 +219,9 @@ class AutonomousCoreEngine(
             }
 
             val deviceContext = """
-                Iteration: $iteration
+                Iteration: $iteration / $maxSafetyIterations
                 Time: ${telemetry.formattedTime}
+                Call State: ${deviceActionManager.getCurrentCallModeName()}
                 Battery: ${telemetry.batteryPercent}% (${if (telemetry.isCharging) "Charging" else "Discharging"})
                 RAM: ${telemetry.ramUsedMb}MB / ${telemetry.ramTotalMb}MB
                 Storage: Free ${telemetry.storageFreeGb}GB / Total ${telemetry.storageTotalGb}GB
@@ -222,6 +232,8 @@ class AutonomousCoreEngine(
                 Screen Recording: ${if (screenRecorderManager.isRecording.value) "ACTIVE (${screenRecorderManager.recordingDurationSeconds.value}s)" else "INACTIVE"}
                 AI Name: ${preferencesManager.aiName}
                 Accessibility Enabled: ${deviceActionManager.isAccessibilityEnabled()}
+                Contacts Permission: ${deviceActionManager.contactsHelper.hasContactsPermission()}
+                Direct Call Permission: ${deviceActionManager.contactsHelper.hasCallPhonePermission()}
                 $buttonsContext
                 Active Screen Content:
                 $a11ySummary
@@ -230,7 +242,16 @@ class AutonomousCoreEngine(
             val stepPrompt = if (iteration == 1) {
                 prompt
             } else {
-                "Goal: $prompt\nCurrent iteration $iteration. Actions previously executed: ${executedActionsLog.takeLast(4).joinToString("; ")}. Check screen content and continue autonomously until the goal is fully accomplished."
+                val history = if (executedActionsLog.isEmpty()) "None yet" else executedActionsLog.takeLast(18).mapIndexed { idx, s -> "${idx + 1}. $s" }.joinToString("\n")
+                val lastPlan = accumulatedThoughts.lastOrNull()?.take(300) ?: ""
+                """
+                ORIGINAL USER GOAL: $prompt
+                CURRENT ITERATION: $iteration / $maxSafetyIterations
+                LAST PLAN/THOUGHT: $lastPlan
+                COMPLETED ACTIONS SO FAR:
+                $history
+                Inspect the UPDATED screen & call state above and execute ONLY the next pending step(s). Keep isGoalCompleted=false until ALL parts of the original goal are actually done.
+                """.trimIndent()
             }
 
             val aiResult = geminiService.processAutonomousDirective(
@@ -263,8 +284,95 @@ class AutonomousCoreEngine(
             // Execute Actions with natural, user-friendly labels
             if (preferencesManager.isAutoActionsEnabled && aiResult.actionsToExecute.isNotEmpty()) {
                 for (action in aiResult.actionsToExecute) {
+                    if (cancelRequested) break
                     val actType = action.type.uppercase().trim()
                     when (actType) {
+                        "WAIT", "DELAY", "SLEEP" -> {
+                            val seconds = ((action.params["seconds"] as? Number)?.toInt() ?: 2).coerceIn(1, 120)
+                            for (s in seconds downTo 1) {
+                                if (cancelRequested) break
+                                _currentStatusMessage.value = "Waiting ${s}s before next step..."
+                                delay(1000)
+                            }
+                            executedActionsLog.add("Waited ${seconds}s")
+                        }
+                        "WAIT_FOR_CALL_END", "WAIT_CALL_END" -> {
+                            val timeoutMin = ((action.params["timeoutMinutes"] as? Number)?.toInt() ?: 30).coerceIn(1, 120)
+                            val deadlineMs = System.currentTimeMillis() + timeoutMin * 60_000L
+                            var sawCallActive = deviceActionManager.isInPhoneCall()
+                            // Allow up to 18s for outgoing call to transition to ringing/connected
+                            val connectDeadlineMs = System.currentTimeMillis() + 18_000L
+                            _currentStatusMessage.value = if (sawCallActive) {
+                                "Waiting for your call to end..."
+                            } else {
+                                "Waiting for call to connect..."
+                            }
+                            while (!cancelRequested && System.currentTimeMillis() < deadlineMs) {
+                                val inCall = deviceActionManager.isInPhoneCall()
+                                if (inCall) {
+                                    sawCallActive = true
+                                    _currentStatusMessage.value = "On call — waiting until you hang up to continue..."
+                                } else if (sawCallActive) {
+                                    // Call transitioned from active -> idle! Brief settle then resume.
+                                    delay(1200)
+                                    break
+                                } else if (System.currentTimeMillis() > connectDeadlineMs) {
+                                    // Call never started (e.g. user didn't tap Call in dialer)
+                                    break
+                                }
+                                delay(1000)
+                            }
+                            executedActionsLog.add(
+                                when {
+                                    cancelRequested -> "Cancelled while waiting for call"
+                                    sawCallActive -> "Call ended — resumed autonomous workflow"
+                                    else -> "No active call detected — proceeding"
+                                }
+                            )
+                        }
+                        "WAIT_FOR_APP" -> {
+                            val targetApp = (action.params["appName"] as? String
+                                ?: action.params["packageName"] as? String ?: "").trim().lowercase()
+                            val timeoutSec = ((action.params["timeoutSeconds"] as? Number)?.toInt() ?: 12).coerceIn(2, 60)
+                            val deadlineMs = System.currentTimeMillis() + timeoutSec * 1000L
+                            var matched = false
+                            _currentStatusMessage.value = "Waiting for $targetApp to open..."
+                            while (!cancelRequested && System.currentTimeMillis() < deadlineMs && targetApp.isNotBlank()) {
+                                val pkg = AutonomousAccessibilityService.currentActivePackage.value.lowercase()
+                                if (pkg.contains(targetApp) || (targetApp.contains("facebook") && pkg.contains("katana"))) {
+                                    matched = true
+                                    delay(700)
+                                    break
+                                }
+                                delay(500)
+                            }
+                            executedActionsLog.add(if (matched) "App '$targetApp' ready" else "Waited for '$targetApp'")
+                        }
+                        "WAIT_FOR_TEXT" -> {
+                            val targetText = (action.params["text"] as? String ?: "").trim()
+                            val timeoutSec = ((action.params["timeoutSeconds"] as? Number)?.toInt() ?: 10).coerceIn(2, 45)
+                            val deadlineMs = System.currentTimeMillis() + timeoutSec * 1000L
+                            var found = false
+                            _currentStatusMessage.value = "Waiting for \"$targetText\" on screen..."
+                            while (!cancelRequested && System.currentTimeMillis() < deadlineMs && targetText.isNotBlank()) {
+                                if (AutonomousAccessibilityService.getInstance()?.hasTextOnScreen(targetText) == true) {
+                                    found = true
+                                    break
+                                }
+                                delay(600)
+                            }
+                            executedActionsLog.add(if (found) "Detected \"$targetText\" on screen" else "Timed out waiting for \"$targetText\"")
+                        }
+                        "SEND_WHATSAPP", "WHATSAPP_MESSAGE", "WHATSAPP" -> {
+                            val contact = action.params["contact"] as? String
+                                ?: action.params["phone"] as? String
+                                ?: action.params["to"] as? String ?: ""
+                            val message = action.params["message"] as? String
+                                ?: action.params["text"] as? String ?: ""
+                            val res = deviceActionManager.openWhatsAppMessage(contact, message)
+                            executedActionsLog.add(res)
+                            delay(1800)
+                        }
                         "SCREEN_RECORD_START", "START_RECORDING", "RECORD_SCREEN" -> {
                             val started = screenRecorderManager.startScreenRecording()
                             executedActionsLog.add(if (started) "Started screen recording" else "Screen recording initialized")
@@ -527,8 +635,9 @@ class AutonomousCoreEngine(
                         }
                         "CALL_CONTACT", "CALL", "DIAL", "PHONE_CALL" -> {
                             val q = action.params["query"] as? String ?: ""
-                            deviceActionManager.callOrDialContact(q)
-                            executedActionsLog.add("Dialed $q")
+                            val res = deviceActionManager.callOrDialContact(q)
+                            executedActionsLog.add(res)
+                            delay(1200)
                         }
                         "BTS_DIAGNOSTIC", "DIAGNOSTIC", "BATTERY_STATUS", "SYSTEM_STATUS" -> {
                             val diag = deviceActionManager.getBtsDiagnostic()
@@ -543,11 +652,26 @@ class AutonomousCoreEngine(
                             deviceActionManager.clearClipboard()
                             executedActionsLog.add("Cleared clipboard")
                         }
-                        "SET_TIMER", "TIMER", "ALARM", "SET_ALARM" -> {
+                        "SET_ALARM", "ALARM" -> {
+                            val hour = (action.params["hour"] as? Number)?.toInt()
+                            val minute = (action.params["minute"] as? Number)?.toInt() ?: 0
+                            val label = action.params["label"] as? String ?: "Alarm"
+                            if (hour != null) {
+                                val res = deviceActionManager.setClockAlarm(hour, minute, label)
+                                executedActionsLog.add(res)
+                            } else {
+                                val minutes = (action.params["minutes"] as? Number)?.toInt() ?: 5
+                                val res = deviceActionManager.setAlarmOrTimer(minutes, label)
+                                executedActionsLog.add(res)
+                            }
+                            delay(800)
+                        }
+                        "SET_TIMER", "TIMER" -> {
                             val minutes = (action.params["minutes"] as? Number)?.toInt() ?: 5
                             val label = action.params["label"] as? String ?: "Autonomous Task"
-                            deviceActionManager.setAlarmOrTimer(minutes, label)
-                            executedActionsLog.add("Set timer for $minutes min")
+                            val res = deviceActionManager.setAlarmOrTimer(minutes, label)
+                            executedActionsLog.add(res)
+                            delay(500)
                         }
                         "NOTE", "TAKE_NOTE", "COPY_NOTE" -> {
                             val note = action.params["content"] as? String ?: ""
@@ -580,16 +704,29 @@ class AutonomousCoreEngine(
             // Invalidate single-turn bitmap for next step iteration
             currentBitmap = null
 
-            // Free will check: stop if the AI has completed its goal or needs no more actions
+            // Free will check: stop if cancelled, or if the AI has completed its goal / needs no more actions
+            if (cancelRequested) {
+                Log.i(tag, "Autonomous execution cancelled by user at iteration $iteration")
+                break
+            }
             if (aiResult.isGoalCompleted || aiResult.actionsToExecute.isEmpty()) {
                 Log.i(tag, "Autonomous goal completed at iteration $iteration")
                 break
             }
 
-            delay(450)
+            // Allow newly opened apps / transitions to render before capturing the next screen state
+            delay(850)
         }
 
-        val result = finalAiResult ?: AutonomousAIResult("Directive completed.")
+        val result = if (cancelRequested) {
+            AutonomousAIResult(
+                text = "Stopped autonomous execution after ${executedActionsLog.size} completed action(s).",
+                thought = "Cancelled by user.",
+                isGoalCompleted = true
+            )
+        } else {
+            finalAiResult ?: AutonomousAIResult("Directive completed.")
+        }
 
         // Save execution log into Room Database
         val logEntry = AutonomousLog(

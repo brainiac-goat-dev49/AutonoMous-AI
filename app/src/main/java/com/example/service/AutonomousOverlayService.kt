@@ -921,6 +921,7 @@ fun AutonomousEllaOverlayContent(
                         item {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 4.dp)
@@ -929,17 +930,41 @@ fun AutonomousEllaOverlayContent(
                                     .border(1.dp, DarkBorder, RoundedCornerShape(16.dp))
                                     .padding(horizontal = 14.dp, vertical = 10.dp)
                             ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = EllaGradient1
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = statusMessage.ifBlank { "Analyzing screen & executing autonomous actions..." },
-                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                                    color = TextPrimary
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = EllaGradient1
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = statusMessage.ifBlank { "Analyzing screen & executing autonomous actions..." },
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                        color = TextPrimary,
+                                        maxLines = 2
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(RoseDanger.copy(alpha = 0.18f))
+                                        .border(1.dp, RoseDanger.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                                        .clickable { AutonomousApp.coreEngine.cancelExecution() }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "Stop",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp
+                                        ),
+                                        color = RoseDanger
+                                    )
+                                }
                             }
                         }
                     }
@@ -1051,7 +1076,9 @@ fun OverlayBottomInputSection(
                 .padding(horizontal = 10.dp, vertical = 4.dp)
         ) {
             Text(
-                text = AutonomousApp.preferencesManager.selectedModel,
+                text = com.example.data.PreferencesManager.modelDisplayName(
+                    AutonomousApp.preferencesManager.selectedModel
+                ),
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontWeight = FontWeight.Bold,
                     fontSize = 10.sp
