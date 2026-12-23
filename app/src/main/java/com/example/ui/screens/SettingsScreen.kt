@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Security
@@ -403,8 +404,8 @@ fun SettingsScreen(
                             aiPlatform = PreferencesManager.PLATFORM_OPENAI
                             prefs.aiPlatform = PreferencesManager.PLATFORM_OPENAI
                             if (!selectedModel.contains("gpt")) {
-                                selectedModel = "gpt-4o-mini"
-                                prefs.selectedModel = "gpt-4o-mini"
+                                selectedModel = PreferencesManager.DEFAULT_OPENAI_MODEL
+                                prefs.selectedModel = PreferencesManager.DEFAULT_OPENAI_MODEL
                             }
                         },
                         label = { Text("OpenAI", fontSize = 11.sp) },
@@ -433,11 +434,7 @@ fun SettingsScreen(
 
                 val availableModels = when (aiPlatform) {
                     PreferencesManager.PLATFORM_GEMINI -> PreferencesManager.GEMINI_MODELS
-                    else -> listOf(
-                        "gpt-4o",
-                        "gpt-4o-mini",
-                        "gpt-4-turbo"
-                    )
+                    else -> PreferencesManager.OPENAI_MODELS
                 }
 
                 FlowRow(
@@ -458,6 +455,10 @@ fun SettingsScreen(
                             "gemini-3.5-flash-lite" -> "Gemini 3.5 Flash Lite"
                             "gemini-flash-latest" -> "Gemini Flash Latest"
                             "gemini-flash-lite-latest" -> "Gemini Flash-Lite Latest"
+                            "gpt-6.3-astra" -> "GPT-6.3 Astra • Flagship"
+                            "gpt-6.2-sol" -> "GPT-6.2 Sol (Default)"
+                            "gpt-6.1-terra" -> "GPT-6.1 Terra • Vision"
+                            "gpt-6-luna" -> "GPT-6 Luna • Fast"
                             else -> m
                         }
                         FilterChip(
@@ -527,6 +528,73 @@ fun SettingsScreen(
                     ),
                     singleLine = true
                 )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Quick links to obtain API keys
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val keyPortalModifier = Modifier.weight(1f)
+                    OutlinedButton(
+                        onClick = {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/app/apikey")).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                            }
+                            runCatching { context.startActivity(intent) }
+                        },
+                        modifier = keyPortalModifier,
+                        border = BorderStroke(
+                            1.dp,
+                            if (aiPlatform == PreferencesManager.PLATFORM_GEMINI) CyanPrimary.copy(alpha = 0.7f) else DarkBorder
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            tint = CyanPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Google AI Studio",
+                            fontSize = 11.sp,
+                            color = TextPrimary,
+                            maxLines = 1
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://platform.openai.com/api-keys")).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                            }
+                            runCatching { context.startActivity(intent) }
+                        },
+                        modifier = keyPortalModifier,
+                        border = BorderStroke(
+                            1.dp,
+                            if (aiPlatform == PreferencesManager.PLATFORM_OPENAI) PurpleAccent.copy(alpha = 0.7f) else DarkBorder
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            tint = PurpleAccent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "OpenAI Platform",
+                            fontSize = 11.sp,
+                            color = TextPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(10.dp))
 

@@ -26,6 +26,7 @@ class PreferencesManager(context: Context) {
         private const val KEY_CUSTOM_API_ENDPOINT = "custom_api_endpoint"
         private const val KEY_TTS_ENGINE = "tts_engine"
         private const val KEY_GEMINI_VOICE = "gemini_voice"
+        private const val KEY_ACTIVE_SESSION_ID = "active_session_id"
 
         const val DEFAULT_WAKE_WORD = "hey autonomous"
         const val DEFAULT_AI_NAME = "AutonoMous AI"
@@ -43,6 +44,13 @@ class PreferencesManager(context: Context) {
             "gemini-flash-latest",
             "gemini-flash-lite-latest"
         )
+        const val DEFAULT_OPENAI_MODEL = "gpt-6.2-sol"
+        val OPENAI_MODELS = listOf(
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna"
+        )
         const val TTS_ENGINE_GEMINI = "GEMINI"
         const val TTS_ENGINE_OFFLINE_NEURAL = "OFFLINE_NEURAL"
         const val TTS_ENGINE_SYSTEM = "SYSTEM"
@@ -56,6 +64,10 @@ class PreferencesManager(context: Context) {
             "gemini-3.5-flash-lite" -> "Gemini 3.5 Flash Lite"
             "gemini-flash-latest" -> "Gemini Flash Latest"
             "gemini-flash-lite-latest" -> "Gemini Flash-Lite Latest"
+            "gpt-6.3-astra" -> "GPT-6.3 Astra"
+            "gpt-6.2-sol" -> "GPT-6.2 Sol"
+            "gpt-6.1-terra" -> "GPT-6.1 Terra"
+            "gpt-6-luna" -> "GPT-6 Luna"
             else -> modelId
         }
     }
@@ -132,15 +144,25 @@ class PreferencesManager(context: Context) {
     var selectedModel: String
         get() {
             val saved = prefs.getString(KEY_SELECTED_MODEL, DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL
-            // Auto-migrate retired Gemini model IDs to the new default
-            return if (saved.startsWith("gemini-", ignoreCase = true) && GEMINI_MODELS.none { it.equals(saved, ignoreCase = true) }) {
-                prefs.edit().putString(KEY_SELECTED_MODEL, DEFAULT_GEMINI_MODEL).apply()
-                DEFAULT_GEMINI_MODEL
-            } else {
-                saved
+            // Auto-migrate retired Gemini and legacy GPT-4 model IDs to current defaults
+            return when {
+                saved.startsWith("gemini-", ignoreCase = true) &&
+                    GEMINI_MODELS.none { it.equals(saved, ignoreCase = true) } -> {
+                    prefs.edit().putString(KEY_SELECTED_MODEL, DEFAULT_GEMINI_MODEL).apply()
+                    DEFAULT_GEMINI_MODEL
+                }
+                saved.startsWith("gpt-4", ignoreCase = true) -> {
+                    prefs.edit().putString(KEY_SELECTED_MODEL, DEFAULT_OPENAI_MODEL).apply()
+                    DEFAULT_OPENAI_MODEL
+                }
+                else -> saved
             }
         }
         set(value) = prefs.edit().putString(KEY_SELECTED_MODEL, value).apply()
+
+    var activeSessionId: String
+        get() = prefs.getString(KEY_ACTIVE_SESSION_ID, "default") ?: "default"
+        set(value) = prefs.edit().putString(KEY_ACTIVE_SESSION_ID, value).apply()
 
     var customApiKey: String
         get() = prefs.getString(KEY_CUSTOM_API_KEY, "") ?: ""

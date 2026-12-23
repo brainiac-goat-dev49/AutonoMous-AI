@@ -61,7 +61,9 @@ class SpeechRecognitionHelper(
 
     private var lastHandledCommand = ""
     private var lastHandledTime = 0L
+    private var lastHotwordTriggerTime = 0L
     private var hasHandledUtterance = false
+    private var hasTriggeredHotwordInSession = false
 
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
     private var modeChangedListener: AudioManager.OnModeChangedListener? = null
@@ -133,10 +135,14 @@ class SpeechRecognitionHelper(
 
     private fun isOtherAppRecording(configs: List<AudioRecordingConfiguration>?): Boolean {
         if (isCallAudioActive()) return true
+        // Only treat an external recording config as a blocker when we are NOT already holding the mic.
+        // Checking configs.size > 1 previously deadlocked some devices whose speech service shares audio sessions.
         if (configs.isNullOrEmpty()) return false
-        val activeCount = configs.size
-        val ourExpectedCount = if (isRecognizerActive || isStartPending) 1 else 0
-        return activeCount > ourExpectedCount
+        return if (isRecognizerActive || isStartPending) {
+            configs.size >= 3
+        } else {
+            false
+        }
     }
 
     private fun cancelScheduledRestarts() {
@@ -207,32 +213,30 @@ class SpeechRecognitionHelper(
         mainHandler.removeCallbacks(restoreBeepRunnable)
 
         if (mutedStreams.isEmpty()) {
-            val streamsToMute = listOf(AudioManager.STREAM_SYSTEM, AudioManager.STREAM_NOTIFICATION)
-            for (stream in streamsToMute) {
-                try {
-                    val alreadyMuted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        am.isStreamMute(stream)
-                    } else {
-                        am.getStreamVolume(stream) == 0
-                    }
-                    if (!alreadyMuted && !am.isVolumeFixed) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            am.setStreamMute(stream, true)
-                        }
-                        mutedStreams.add(stream)
-                    }
-                } catch (_: SecurityException) {
-                    // Device DND policy prevents changing stream mute; ignore safely
-                } catch (_: Exception) {
+            // Only briefly mute STREAM_SYSTEM (the mic start chime) — never silence user notifications
+            val stream = AudioManager.STREAM_SYSTEM
+            try {
+                val alreadyMuted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.isStreamMute(stream)
+                } else {
+                    am.getStreamVolume(stream) == 0
                 }
+                if (!alreadyMuted && !am.isVolumeFixed) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        am.setStreamMute(stream, true)
+                    }
+                    mutedStreams.add(stream)
+                }
+            } catch (_: SecurityException) {
+            } catch (_: Exception) {
             }
         }
 
-        // Safety restore so device is never left muted if onReadyForSpeech never fires
-        mainHandler.postDelayed(restoreBeepRunnable, 850L)
+        // Fast safety restore so system audio is never left muted
+        mainHandler.postDelayed(restoreBeepRunnable, 650L)
     }
 
     private fun unmuteRecognitionBeep() {
@@ -261,9 +265,10 @@ class SpeechRecognitionHelper(
             isRecognizerActive = true
             _isListening.value = true
             hasHandledUtterance = false
+            hasTriggeredHotwordInSession = false
             consecutiveErrors = 0
-            // Unmute shortly after recognizer settles so beep is swallowed
-            mainHandler.postDelayed(restoreBeepRunnable, 220L)
+            // Unmute shortly after recognizer settles so chime is swallowed
+            mainHandler.postDelayed(restoreBeepRunnable, 180L)
         }
 
         override fun onBeginningOfSpeech() {
@@ -308,34 +313,34 @@ class SpeechRecognitionHelper(
                 return
             }
 
-            // Continuous mode error handling with calm backoff (no ping storm!)
+            // Continuous mode error handling: fast calm recovery so the live mic never stays dead
             when (error) {
                 SpeechRecognizer.ERROR_AUDIO,
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
                 SpeechRecognizer.ERROR_CLIENT -> {
-                    consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
+                    consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
                     destroyRecognizerInstance()
                     if (!isPausedExternally && !isDestroyed) {
-                        isPausedForOtherApp = true
-                        val backoff = (2200L * consecutiveErrors).coerceAtMost(8000L)
-                        scheduleResumeCheck(backoff)
+                        isPausedForOtherApp = false
+                        val backoff = (1200L * consecutiveErrors).coerceAtMost(5000L)
+                        scheduleRestart(backoff)
                     }
                 }
                 SpeechRecognizer.ERROR_NO_MATCH,
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                    // Normal silence cycle — wait calmly before re-arming silently
+                    // Normal silence cycle — re-arm silently and promptly
                     consecutiveErrors = 0
-                    scheduleRestart(900L)
+                    scheduleRestart(350L)
                 }
                 SpeechRecognizer.ERROR_NETWORK,
                 SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
-                    consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
-                    val backoff = (2000L * consecutiveErrors).coerceAtMost(10000L)
+                    consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
+                    val backoff = (1500L * consecutiveErrors).coerceAtMost(6000L)
                     scheduleRestart(backoff)
                 }
                 else -> {
-                    consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(5)
-                    val backoff = (1500L * consecutiveErrors).coerceAtMost(6000L)
+                    consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
+                    val backoff = (1200L * consecutiveErrors).coerceAtMost(4500L)
                     scheduleRestart(backoff)
                 }
             }
@@ -366,9 +371,13 @@ class SpeechRecognitionHelper(
                         // Single-shot dictation: deliver raw transcribed text
                         onCommandReceived(recognizedText)
                     } else {
-                        val matchedWakeWord = wakeWords.firstOrNull { lower.contains(it) }
+                        val matchedWakeWord = wakeWords.firstOrNull { it.isNotBlank() && lower.contains(it) }
                         if (matchedWakeWord != null) {
-                            onHotwordDetected(matchedWakeWord)
+                            if (!hasTriggeredHotwordInSession && (now - lastHotwordTriggerTime) > 3500L) {
+                                hasTriggeredHotwordInSession = true
+                                lastHotwordTriggerTime = now
+                                onHotwordDetected(matchedWakeWord)
+                            }
                             val commandAfterWakeWord = lower.substringAfter(matchedWakeWord).trim()
                             if (commandAfterWakeWord.isNotBlank()) {
                                 onCommandReceived(commandAfterWakeWord)
@@ -381,7 +390,7 @@ class SpeechRecognitionHelper(
             }
 
             if (isContinuousMode) {
-                scheduleRestart(850L)
+                scheduleRestart(350L)
             } else {
                 onSessionFinished?.invoke()
             }
@@ -395,18 +404,17 @@ class SpeechRecognitionHelper(
             _partialText.value = partial
             onPartialText?.invoke(partial)
 
-            // Only trigger hotword early in continuous mode when there's a wake word clearly spoken
-            if (isContinuousMode && !hasHandledUtterance) {
+            // Instant Siri-like wake-word trigger on partial speech without waiting for silence timeout
+            if (isContinuousMode && !hasTriggeredHotwordInSession) {
+                val now = System.currentTimeMillis()
                 val lower = partial.lowercase(Locale.ROOT)
                 val matchedWakeWord = wakeWords.firstOrNull {
-                    it.length >= 4 && lower.contains(it)
+                    it.length >= 3 && lower.contains(it)
                 }
-                if (matchedWakeWord != null) {
-                    val commandAfter = lower.substringAfter(matchedWakeWord).trim()
-                    if (commandAfter.isEmpty()) {
-                        // Wake word alone — let onResults finalize or open HUD only once
-                        return
-                    }
+                if (matchedWakeWord != null && (now - lastHotwordTriggerTime) > 3500L) {
+                    hasTriggeredHotwordInSession = true
+                    lastHotwordTriggerTime = now
+                    onHotwordDetected(matchedWakeWord)
                 }
             }
         }
@@ -536,14 +544,9 @@ class SpeechRecognitionHelper(
             }
 
             if (speechRecognizer == null) {
-                speechRecognizer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    SpeechRecognizer.isOnDeviceRecognitionAvailable(context.applicationContext)
-                ) {
-                    Log.d(tag, "Creating On-Device SpeechRecognizer")
-                    SpeechRecognizer.createOnDeviceSpeechRecognizer(context.applicationContext)
-                } else {
-                    SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
-                }
+                // Always prefer standard SpeechRecognizer which reliably handles both online & offline packs
+                // (createOnDeviceSpeechRecognizer can fail silently on devices without preinstalled packs).
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
                 speechRecognizer?.setRecognitionListener(recognitionListener)
             }
 
@@ -555,24 +558,25 @@ class SpeechRecognitionHelper(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
                 if (isContinuousMode) {
-                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                    putExtra("android.speech.extra.DICTATION_MODE", true)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 15000L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 12000L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 10000L)
+                    // Responsive silence timeouts so wake word & commands fire promptly like Siri
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2800L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
                 } else {
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
                 }
             }
 
-            // Swallow system beep on continuous restarts
+            // Briefly mute system mic chime on continuous restarts
             if (isContinuousMode) {
                 muteRecognitionBeepTemporarily()
             }
 
             isStartPending = true
+            hasTriggeredHotwordInSession = false
             speechRecognizer?.startListening(intent)
             _isListening.value = true
         } catch (e: Exception) {

@@ -28,7 +28,8 @@ data class AutonomousAIResult(
     val actionsToExecute: List<AutonomousAction> = emptyList(),
     val isGoalCompleted: Boolean = true,
     val searchSources: List<String> = emptyList(),
-    val rawResponse: String = ""
+    val rawResponse: String = "",
+    val isError: Boolean = false
 )
 
 data class AutonomousAction(
@@ -90,7 +91,7 @@ class GeminiService {
         }
 
         if (platform.equals("OPENAI", ignoreCase = true)) {
-            val openAiModel = if (model.isNotBlank() && !model.contains("gemini", ignoreCase = true)) model else "gpt-4o-mini"
+            val openAiModel = if (model.isNotBlank() && !model.contains("gemini", ignoreCase = true)) model else "gpt-6.2-sol"
             val endpoint = customEndpoint.trim().ifBlank { "https://api.openai.com/v1/chat/completions" }
             return@withContext try {
                 val root = JSONObject().apply {
@@ -216,13 +217,39 @@ class GeminiService {
     }
 
     private fun extractApiErrorMessage(body: String, httpCode: Int): String {
-        return try {
+        val parsed = try {
             val json = JSONObject(body)
-            val msg = json.optJSONObject("error")?.optString("message").orEmpty()
-            msg.ifBlank { body.take(140).ifBlank { "HTTP error $httpCode" } }
+            val errObj = json.optJSONObject("error")
+            val msg = errObj?.optString("message").orEmpty()
+            val status = errObj?.optString("status").orEmpty()
+            val codeStr = errObj?.optString("code").orEmpty()
+            val detail = listOf(status, codeStr).filter { it.isNotBlank() }.joinToString("/")
+            when {
+                msg.isNotBlank() && detail.isNotBlank() -> "$msg ($detail)"
+                msg.isNotBlank() -> msg
+                else -> body.take(220).ifBlank { "Empty error response" }
+            }
         } catch (_: Exception) {
-            body.take(140).ifBlank { "HTTP error $httpCode" }
+            body.take(220).ifBlank { "Empty error response" }
         }
+        val hint = when (httpCode) {
+            400 -> "Check request format or selected model parameters."
+            401 -> "Invalid or revoked API key. Verify your key in Settings."
+            403 -> "Access denied. Check API key permissions, billing, or region restrictions."
+            404 -> "Model or endpoint not found. Switch to another model in Settings."
+            429 -> "Rate limit or quota exceeded. Wait a moment or check billing quota."
+            500, 502, 503, 504 -> "Provider server is temporarily unavailable. Please retry shortly."
+            else -> ""
+        }
+        return if (hint.isNotBlank()) "$parsed — $hint" else parsed
+    }
+
+    private fun describeNetworkException(e: Exception, target: String): String = when (e) {
+        is UnknownHostException -> "No internet connection or DNS lookup failed for $target."
+        is SocketTimeoutException -> "Request to $target timed out. Check your connection speed or retry."
+        is java.net.ConnectException -> "Could not establish connection to $target (${e.message ?: "connection refused"})."
+        is javax.net.ssl.SSLException -> "Secure TLS/SSL error contacting $target: ${e.message ?: "handshake failed"}."
+        else -> "${e.javaClass.simpleName}: ${e.message ?: "Unexpected network failure"}"
     }
 
     suspend fun generateSpeechTtsAudio(
@@ -334,41 +361,41 @@ class GeminiService {
     ): AutonomousAIResult = withContext(Dispatchers.IO) {
         val effectiveApiKey = if (customApiKey.isNotBlank()) customApiKey.trim() else BuildConfig.GEMINI_API_KEY.trim()
         if (effectiveApiKey.isBlank() || effectiveApiKey == "MY_GEMINI_API_KEY") {
+            val providerName = if (platform.equals("OPENAI", ignoreCase = true)) "OpenAI" else "Gemini"
             Log.e(tag, "No active API key configured.")
             return@withContext AutonomousAIResult(
-                text = "Please configure your API key in Settings to use AutonoMous AI.",
-                thought = "Error: No API key configured. Please enter your Gemini or OpenAI API key in Settings.",
+                text = "API key missing: No $providerName API key is configured. Open Settings -> AI Platform & Model Engine to add your key (tap the link there to generate one), then press Retry.",
+                thought = "Error: Missing $providerName API key.",
                 actionsToExecute = emptyList(),
-                isGoalCompleted = true
+                isGoalCompleted = true,
+                isError = true
             )
         }
 
         // 1. OpenAI / Custom compatible API
         if (platform.equals("OPENAI", ignoreCase = true)) {
             val key = effectiveApiKey
-            val openAiModel = if (model.isNotBlank() && !model.contains("gemini")) model else "gpt-4o-mini"
-            val endpoint = if (customEndpoint.isNotBlank()) customEndpoint else "https://api.openai.com/v1/chat/completions"
-            
-            try {
-                val openAiResult = tryCallOpenAIModel(
-                    endpoint = endpoint,
-                    apiKey = key,
-                    model = openAiModel,
-                    prompt = prompt,
-                    deviceContext = deviceContext,
-                    bitmap = bitmap
-                )
-                if (openAiResult != null) {
-                    return@withContext openAiResult
-                }
-            } catch (e: Exception) {
-                Log.w(tag, "OpenAI execution exception: ${e.message}")
+            val openAiModel = if (model.isNotBlank() && !model.contains("gemini", ignoreCase = true)) model.trim() else "gpt-6.2-sol"
+            val endpoint = if (customEndpoint.isNotBlank()) customEndpoint.trim() else "https://api.openai.com/v1/chat/completions"
+
+            val (openAiResult, openAiError) = tryCallOpenAIModel(
+                endpoint = endpoint,
+                apiKey = key,
+                model = openAiModel,
+                prompt = prompt,
+                deviceContext = deviceContext,
+                bitmap = bitmap
+            )
+            if (openAiResult != null) {
+                return@withContext openAiResult
             }
+            val detail = openAiError ?: "Unknown OpenAI API failure."
             return@withContext AutonomousAIResult(
-                text = "Failed to communicate with OpenAI API. Please check your API key and connection.",
-                thought = "OpenAI API request failed",
+                text = "OpenAI request failed ($openAiModel): $detail",
+                thought = "OpenAI API error on $openAiModel: $detail",
                 actionsToExecute = emptyList(),
-                isGoalCompleted = true
+                isGoalCompleted = true,
+                isError = true
             )
         }
 
@@ -380,60 +407,76 @@ class GeminiService {
             "gemini-flash-latest",
             "gemini-flash-lite-latest"
         )
-        val candidateModels = if (model.isNotBlank() && model.contains("gemini", ignoreCase = true)) {
-            (listOf(model.trim()) + defaultModels).distinct()
+        val primaryModel = if (model.isNotBlank() && model.contains("gemini", ignoreCase = true)) {
+            model.trim()
         } else {
-            defaultModels
+            "gemini-helium"
+        }
+        val candidateModels = (listOf(primaryModel) + defaultModels).distinct()
+
+        val errorsByModel = mutableListOf<String>()
+        var lastError = "No response received from Gemini API."
+        for (m in candidateModels) {
+            val (result, firstErr) = tryCallGeminiModel(
+                model = m,
+                apiKey = effectiveApiKey,
+                prompt = prompt,
+                deviceContext = deviceContext,
+                isThinkingMode = isThinkingMode,
+                bitmap = bitmap,
+                enableSearchGrounding = attachmentBytes == null,
+                customEndpoint = customEndpoint,
+                attachmentBytes = attachmentBytes,
+                attachmentMimeType = attachmentMimeType
+            )
+
+            if (result != null) {
+                return@withContext result
+            }
+            if (!firstErr.isNullOrBlank()) {
+                lastError = firstErr
+                // Skip retrying without grounding on auth/quota/missing-key errors that won't change
+                if (firstErr.startsWith("HTTP 401") || firstErr.startsWith("HTTP 403") || firstErr.contains("API key not valid", ignoreCase = true)) {
+                    errorsByModel.add("$m: $firstErr")
+                    break
+                }
+            }
+
+            // Quick retry without search grounding (some models reject googleSearch tool)
+            val (retryResult, retryErr) = tryCallGeminiModel(
+                model = m,
+                apiKey = effectiveApiKey,
+                prompt = prompt,
+                deviceContext = deviceContext,
+                isThinkingMode = isThinkingMode,
+                bitmap = bitmap,
+                enableSearchGrounding = false,
+                customEndpoint = customEndpoint,
+                attachmentBytes = attachmentBytes,
+                attachmentMimeType = attachmentMimeType
+            )
+
+            if (retryResult != null) {
+                return@withContext retryResult
+            }
+            val modelErr = retryErr ?: firstErr ?: "Unknown error"
+            lastError = modelErr
+            errorsByModel.add("$m: $modelErr")
         }
 
-        var lastError = "Unknown error"
-        for (m in candidateModels) {
-            try {
-                val result = tryCallGeminiModel(
-                    model = m,
-                    apiKey = effectiveApiKey,
-                    prompt = prompt,
-                    deviceContext = deviceContext,
-                    isThinkingMode = isThinkingMode,
-                    bitmap = bitmap,
-                    enableSearchGrounding = attachmentBytes == null,
-                    customEndpoint = customEndpoint,
-                    attachmentBytes = attachmentBytes,
-                    attachmentMimeType = attachmentMimeType
-                )
-
-                if (result != null) {
-                    return@withContext result
-                }
-
-                // Quick retry without search grounding
-                val retryResult = tryCallGeminiModel(
-                    model = m,
-                    apiKey = effectiveApiKey,
-                    prompt = prompt,
-                    deviceContext = deviceContext,
-                    isThinkingMode = isThinkingMode,
-                    bitmap = bitmap,
-                    enableSearchGrounding = false,
-                    customEndpoint = customEndpoint,
-                    attachmentBytes = attachmentBytes,
-                    attachmentMimeType = attachmentMimeType
-                )
-
-                if (retryResult != null) {
-                    return@withContext retryResult
-                }
-            } catch (e: Exception) {
-                lastError = e.message ?: "Network error"
-                Log.w(tag, "Model $m call encountered error: $lastError")
-            }
+        val summary = if (errorsByModel.isNotEmpty()) {
+            "Gemini request failed (tried ${errorsByModel.size} model${if (errorsByModel.size > 1) "s" else ""}).\nPrimary ($primaryModel): ${errorsByModel.first()}" +
+                if (errorsByModel.size > 1) "\nLast error: ${errorsByModel.last()}" else ""
+        } else {
+            "Gemini request failed ($primaryModel): $lastError"
         }
 
         AutonomousAIResult(
-            text = "Unable to connect to Gemini API. Please verify your API key and network connection.",
-            thought = "Gemini API request failed: $lastError",
+            text = summary,
+            thought = "Gemini API request failed: ${errorsByModel.joinToString(" | ").ifBlank { lastError }}",
             actionsToExecute = emptyList(),
-            isGoalCompleted = true
+            isGoalCompleted = true,
+            isError = true
         )
     }
 
@@ -448,7 +491,7 @@ class GeminiService {
         customEndpoint: String = "",
         attachmentBytes: ByteArray? = null,
         attachmentMimeType: String? = null
-    ): AutonomousAIResult? {
+    ): Pair<AutonomousAIResult?, String?> {
         val endpoint = if (customEndpoint.isNotBlank()) {
             if (customEndpoint.contains("?key=")) customEndpoint else "$customEndpoint?key=$apiKey"
         } else {
@@ -537,6 +580,7 @@ class GeminiService {
                     - BTS_DIAGNOSTIC
                     - SYSTEM_SETTINGS (settingType: "wifi"|"bluetooth"|"display"|"sound"|"apps"|"battery"|"date"|"accessibility"|"general")
                     - NOTE (content: string)
+                    - SAVE_MEMORY (category: "Personal"|"Contacts"|"Preferences"|"Routines"|"Work", content: string) — saves an enduring fact about the user into their Memory Bank so you remember it in future chats (e.g., mom's name, home address, favorite music app, preferred tone)
                     - CLEAR_CLIPBOARD
                 """.trimIndent())
             }
@@ -596,19 +640,22 @@ class GeminiService {
                 .post(requestBody)
                 .build()
 
-            val response = client.newCall(request).execute()
-            val responseCode = response.code
-            val responseBody = response.body?.string() ?: ""
+            client.newCall(request).execute().use { response ->
+                val responseCode = response.code
+                val responseBody = response.body?.string() ?: ""
 
-            if (response.isSuccessful && responseBody.isNotBlank()) {
-                return parseGeminiResponse(responseBody, prompt)
-            } else {
-                Log.w(tag, "Model $model returned code $responseCode: ${responseBody.take(200)}")
-                return null
+                if (response.isSuccessful && responseBody.isNotBlank()) {
+                    return Pair(parseGeminiResponse(responseBody, prompt), null)
+                } else {
+                    val err = "HTTP $responseCode: ${extractApiErrorMessage(responseBody, responseCode)}"
+                    Log.w(tag, "Model $model returned $err")
+                    return Pair(null, err)
+                }
             }
         } catch (e: Exception) {
-            Log.w(tag, "Model $model invocation error: ${e.message}")
-            return null
+            val err = describeNetworkException(e, "Gemini ($model)")
+            Log.w(tag, "Model $model invocation error: $err")
+            return Pair(null, err)
         }
     }
 
@@ -619,7 +666,7 @@ class GeminiService {
         prompt: String,
         deviceContext: String,
         bitmap: Bitmap?
-    ): AutonomousAIResult? {
+    ): Pair<AutonomousAIResult?, String?> {
         try {
             val rootJson = JSONObject()
             rootJson.put("model", model)
@@ -632,10 +679,10 @@ class GeminiService {
                 put("role", "system")
                 put("content", """
                     You are AutonoMous AI, an autonomous executive device companion for Android.
-                    Current Device Context & Screen State:
+                    Current Device Context, Memory Bank & Screen State:
                     $deviceContext
                     
-                    When executing actions, you MUST emit them strictly in a JSON block wrapped inside <<<ACTIONS and ACTIONS>>>:
+                    When executing actions (including SAVE_MEMORY to remember user facts), emit them strictly in a JSON block wrapped inside <<<ACTIONS and ACTIONS>>>:
                     THOUGHT: Your reasoning here
                     
                     <<<ACTIONS
@@ -667,22 +714,29 @@ class GeminiService {
                 reqBuilder.addHeader("Authorization", "Bearer $apiKey")
             }
 
-            val response = client.newCall(reqBuilder.build()).execute()
-            val responseBody = response.body?.string() ?: ""
+            client.newCall(reqBuilder.build()).execute().use { response ->
+                val responseCode = response.code
+                val responseBody = response.body?.string() ?: ""
 
-            if (response.isSuccessful && responseBody.isNotBlank()) {
-                val root = JSONObject(responseBody)
-                val choices = root.optJSONArray("choices")
-                val firstChoice = choices?.optJSONObject(0)
-                val msg = firstChoice?.optJSONObject("message")
-                val text = msg?.optString("content", "") ?: ""
+                if (response.isSuccessful && responseBody.isNotBlank()) {
+                    val root = JSONObject(responseBody)
+                    val choices = root.optJSONArray("choices")
+                    val firstChoice = choices?.optJSONObject(0)
+                    val msg = firstChoice?.optJSONObject("message")
+                    val text = msg?.optString("content", "") ?: ""
 
-                return parseRawAiTextResponse(text, prompt, responseBody)
+                    return Pair(parseRawAiTextResponse(text, prompt, responseBody), null)
+                } else {
+                    val err = "HTTP $responseCode: ${extractApiErrorMessage(responseBody, responseCode)}"
+                    Log.w(tag, "OpenAI ($model) returned $err")
+                    return Pair(null, err)
+                }
             }
         } catch (e: Exception) {
-            Log.w(tag, "OpenAI API invocation error: ${e.message}")
+            val err = describeNetworkException(e, "OpenAI ($model)")
+            Log.w(tag, "OpenAI API invocation error: $err")
+            return Pair(null, err)
         }
-        return null
     }
 
     private fun parseGeminiResponse(jsonString: String, originalPrompt: String): AutonomousAIResult {

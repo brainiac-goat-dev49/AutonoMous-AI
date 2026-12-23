@@ -28,7 +28,10 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,6 +67,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -74,10 +78,13 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.VolumeMute
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -143,6 +150,8 @@ import com.example.device.SpeechRecognitionHelper
 import com.example.ui.AttachmentPickerActivity
 import com.example.ui.components.ChatHistoryContent
 import com.example.ui.components.ChatHistorySidebar
+import com.example.ui.components.ListeningWaveformBars
+import com.example.ui.components.OverlayMediaPickerSheet
 import com.example.ui.components.VoiceSynthesizerDots
 import kotlinx.coroutines.delay
 import com.example.ui.theme.CyanPrimary
@@ -277,6 +286,11 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+        // Temporarily hides overlay during screenshot capture so the HUD isn't in the photo
+        @Suppress("DEPRECATION")
+        val lockFlags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+
         // Full Screen Transparent Overlay - starts NOT_FOCUSABLE so background apps retain input/focus!
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -284,7 +298,8 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
             layoutType,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS,
+                    WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
+                    lockFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
@@ -339,6 +354,10 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
         }
     }
 
+    fun setOverlayAlpha(alpha: Float) {
+        overlayView?.alpha = alpha.coerceIn(0f, 1f)
+    }
+
     private fun hideOverlay() {
         if (isOverlayAttached && overlayView != null) {
             try {
@@ -379,12 +398,17 @@ fun AutonomousEllaOverlayContent(
     var hasCopiedLastResponse by remember { mutableStateOf(false) }
     var isDictationMode by remember { mutableStateOf(false) }
     var dictationBaseText by remember { mutableStateOf("") }
+    // Open HUD directly in live voice-listening ||||| waveform mode by default
+    var isVoiceInputVisible by remember { mutableStateOf(true) }
     var isManualMicMuted by remember { mutableStateOf(false) }
+    var showMediaPickerSheet by remember { mutableStateOf(false) }
 
     val isExecuting by AutonomousApp.coreEngine.isExecuting.collectAsState()
     val statusMessage by AutonomousApp.coreEngine.currentStatusMessage.collectAsState()
     val isSpeaking by AutonomousApp.ttsManager.isSpeaking.collectAsState()
     val chatMessages by AutonomousApp.coreEngine.chatMessages.collectAsState()
+    val chatSessions by AutonomousApp.coreEngine.chatSessions.collectAsState()
+    val currentSessionId by AutonomousApp.coreEngine.currentSessionId.collectAsState()
     val activePackage by AutonomousAccessibilityService.currentActivePackage.collectAsState()
     val pendingAttachment by AttachmentManager.pendingAttachment.collectAsState()
     val isPhoneCallActive by MicSessionCoordinator.isPhoneCallActive.collectAsState()
@@ -403,6 +427,7 @@ fun AutonomousEllaOverlayContent(
     // Single coordinated speech recognition helper (never competes with background service!)
     var speechHelper by remember { mutableStateOf<SpeechRecognitionHelper?>(null) }
     val helperListening by speechHelper?.isListening?.collectAsState() ?: remember { mutableStateOf(false) }
+    val helperRmsDb by speechHelper?.rmsDb?.collectAsState() ?: remember { mutableStateOf(0f) }
 
     val latestIsDictation = remember { mutableStateOf(false) }
     val latestBaseText = remember { mutableStateOf("") }
@@ -472,23 +497,74 @@ fun AutonomousEllaOverlayContent(
         }
     }
 
-    val startHudDictation: () -> Unit = {
-        val helper = speechHelper
-        if (helper != null) {
-            if (isDictationMode) {
-                helper.stopListening()
-                isDictationMode = false
-                MicSessionCoordinator.setHudDictationActive(false)
+    // Switch from voice ||||| bar -> text input box cleanly
+    val stopVoiceToTextMode: () -> Unit = {
+        isVoiceInputVisible = false
+        isManualMicMuted = true
+        isDictationMode = false
+        MicSessionCoordinator.setHudDictationActive(false)
+        speechHelper?.stopListening()
+        AutonomousOverlayService.getInstance()?.setOverlayFocusable(true)
+    }
+
+    // Switch back to live voice ||||| bar mode from text input
+    val enterLiveVoiceMode: () -> Unit = {
+        chatInputText = ""
+        isVoiceInputVisible = true
+        isManualMicMuted = false
+        isDictationMode = false
+        MicSessionCoordinator.setHudDictationActive(false)
+        keyboardController?.hide()
+        AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
+        speechHelper?.startListening(continuous = true)
+    }
+
+    val captureCleanScreenAttachment: () -> Unit = {
+        coroutineScope.launch {
+            val svc = AutonomousOverlayService.getInstance()
+            svc?.setOverlayAlpha(0f)
+            delay(140L)
+            val bmp = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                AutonomousAccessibilityService.getInstance()?.captureScreenBitmap()
+            }
+            svc?.setOverlayAlpha(1f)
+            if (bmp != null) {
+                AttachmentManager.setAttachment(
+                    PendingAttachment(
+                        uri = null,
+                        displayName = "screen_capture.jpg",
+                        mimeType = "image/jpeg",
+                        sizeBytes = 0L,
+                        bitmap = bmp
+                    )
+                )
             } else {
-                // Pause main continuous wake/HUD listener until voice-to-text completes
-                dictationBaseText = chatInputText
-                isDictationMode = true
-                MicSessionCoordinator.setHudDictationActive(true)
-                helper.pause()
-                coroutineScope.launch {
-                    delay(200L)
-                    if (isDictationMode && !isSpeaking && !isPhoneCallActive) {
-                        helper.startListening(continuous = false)
+                Toast.makeText(context, "Enable Accessibility to capture screen", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val startHudDictation: () -> Unit = {
+        if (!isVoiceInputVisible && chatInputText.isBlank()) {
+            enterLiveVoiceMode()
+        } else {
+            val helper = speechHelper
+            if (helper != null) {
+                if (isDictationMode) {
+                    helper.stopListening()
+                    isDictationMode = false
+                    MicSessionCoordinator.setHudDictationActive(false)
+                } else {
+                    dictationBaseText = chatInputText
+                    isDictationMode = true
+                    isManualMicMuted = false
+                    MicSessionCoordinator.setHudDictationActive(true)
+                    helper.pause()
+                    coroutineScope.launch {
+                        delay(200L)
+                        if (isDictationMode && !isSpeaking && !isPhoneCallActive) {
+                            helper.startListening(continuous = false)
+                        }
                     }
                 }
             }
@@ -539,20 +615,20 @@ fun AutonomousEllaOverlayContent(
                     shadowElevation = 16.dp
                 ) {
                     ChatHistoryContent(
-                        messages = chatMessages,
+                        sessions = chatSessions,
+                        currentSessionId = currentSessionId,
                         onClose = null,
-                        onSelectMessage = { selectedMsg ->
-                            if (selectedMsg.isUser) {
-                                AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
-                                keyboardController?.hide()
-                                onExecuteCommand(selectedMsg.text, null)
-                            }
+                        onNewChat = {
+                            AutonomousApp.coreEngine.startNewChat()
                         },
-                        onDeleteMessage = { id ->
-                            AutonomousApp.coreEngine.deleteChatMessage(id)
+                        onSelectSession = { sessionId ->
+                            AutonomousApp.coreEngine.selectSession(sessionId)
+                        },
+                        onDeleteSession = { sessionId ->
+                            AutonomousApp.coreEngine.deleteSession(sessionId)
                         },
                         onClearAll = {
-                            AutonomousApp.coreEngine.clearChatHistory()
+                            AutonomousApp.coreEngine.clearAllSessions()
                         }
                     )
                 }
@@ -633,39 +709,17 @@ fun AutonomousEllaOverlayContent(
                         verticalArrangement = Arrangement.Top,
                         contentPadding = PaddingValues(vertical = 4.dp)
                     ) {
-                        items(chatMessages.takeLast(8), key = { it.id }) { msg ->
+                        items(chatMessages, key = { it.id }) { msg ->
                             if (msg.isUser) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(20.dp))
-                                            .background(EllaBubbleUser)
-                                            .padding(horizontal = 14.dp, vertical = 8.dp)
-                                    ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = msg.text,
-                                                style = MaterialTheme.typography.bodyMedium.copy(
-                                                    fontWeight = FontWeight.Medium,
-                                                    fontSize = 14.sp
-                                                ),
-                                                color = Color.White
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Icon(
-                                                imageVector = Icons.Default.Edit,
-                                                contentDescription = null,
-                                                tint = Color.White.copy(alpha = 0.7f),
-                                                modifier = Modifier.size(12.dp)
-                                            )
-                                        }
+                                UserMessageBubble(
+                                    text = msg.text,
+                                    onCopy = {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Message", msg.text))
+                                        AutonomousApp.deviceActionManager.vibrate(25)
+                                        Toast.makeText(context, "Copied message", Toast.LENGTH_SHORT).show()
                                     }
-                                }
+                                )
                             } else {
                                 Box(modifier = Modifier.padding(vertical = 4.dp)) {
                                     EllaAssistantMessageCard(
@@ -684,6 +738,9 @@ fun AutonomousEllaOverlayContent(
                                             clipboard.setPrimaryClip(clip)
                                             AutonomousApp.deviceActionManager.vibrate(30)
                                             Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                                        },
+                                        onRetry = {
+                                            AutonomousApp.coreEngine.retryMessage(msg)
                                         },
                                         onExecutePrompt = { p -> onExecuteCommand(p, null) }
                                     )
@@ -721,45 +778,37 @@ fun AutonomousEllaOverlayContent(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
+                    // In-HUD Media Picker Sheet (Tablet)
+                    OverlayMediaPickerSheet(
+                        visible = showMediaPickerSheet,
+                        onDismiss = { showMediaPickerSheet = false },
+                        onCaptureScreenNow = captureCleanScreenAttachment,
+                        onAttachPending = { AttachmentManager.setAttachment(it) },
+                        onBrowsePhotos = {
+                            onDismiss()
+                            AttachmentPickerActivity.launch(context, AttachmentPickerActivity.MODE_IMAGE)
+                        },
+                        onBrowseFiles = {
+                            onDismiss()
+                            AttachmentPickerActivity.launch(context, AttachmentPickerActivity.MODE_FILE)
+                        }
+                    )
+
                     // BOTTOM INPUT SECTION
                     OverlayBottomInputSection(
                         chatInputText = chatInputText,
                         onChatInputChange = { chatInputText = it },
+                        isVoiceInputVisible = isVoiceInputVisible,
                         isListeningToSpeech = helperListening,
+                        rmsDb = helperRmsDb,
                         isDictationMode = isDictationMode,
                         isExecuting = isExecuting,
                         gradientBorder = gradientBorder,
                         pulseGlow = pulseGlow,
                         pendingAttachment = pendingAttachment,
                         onRemoveAttachment = { AttachmentManager.clear() },
-                        onPickImage = {
-                            onDismiss()
-                            AttachmentPickerActivity.launch(context, AttachmentPickerActivity.MODE_IMAGE)
-                        },
-                        onPickFile = {
-                            onDismiss()
-                            AttachmentPickerActivity.launch(context, AttachmentPickerActivity.MODE_FILE)
-                        },
-                        onCaptureScreenAttachment = {
-                            coroutineScope.launch {
-                                val bmp = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                                    AutonomousAccessibilityService.getInstance()?.captureScreenBitmap()
-                                }
-                                if (bmp != null) {
-                                    AttachmentManager.setAttachment(
-                                        PendingAttachment(
-                                            uri = null,
-                                            displayName = "screen_capture.jpg",
-                                            mimeType = "image/jpeg",
-                                            sizeBytes = 0L,
-                                            bitmap = bmp
-                                        )
-                                    )
-                                } else {
-                                    Toast.makeText(context, "Enable Accessibility to capture screen", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        },
+                        onStopVoiceToText = stopVoiceToTextMode,
+                        onOpenMediaPicker = { showMediaPickerSheet = !showMediaPickerSheet },
                         onDictationToggle = startHudDictation,
                         onExecuteCommand = { cmd, att -> onExecuteCommand(cmd, att) },
                         onClearInput = { chatInputText = "" }
@@ -859,39 +908,17 @@ fun AutonomousEllaOverlayContent(
                     verticalArrangement = Arrangement.Top,
                     contentPadding = PaddingValues(vertical = 4.dp)
                 ) {
-                    items(chatMessages.takeLast(6), key = { it.id }) { msg ->
+                    items(chatMessages, key = { it.id }) { msg ->
                         if (msg.isUser) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.End
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(20.dp))
-                                        .background(EllaBubbleUser)
-                                        .padding(horizontal = 14.dp, vertical = 8.dp)
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            text = msg.text,
-                                            style = MaterialTheme.typography.bodyMedium.copy(
-                                                fontWeight = FontWeight.Medium,
-                                                fontSize = 14.sp
-                                            ),
-                                            color = Color.White
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Icon(
-                                            imageVector = Icons.Default.Edit,
-                                            contentDescription = null,
-                                            tint = Color.White.copy(alpha = 0.7f),
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                    }
+                            UserMessageBubble(
+                                text = msg.text,
+                                onCopy = {
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("Message", msg.text))
+                                    AutonomousApp.deviceActionManager.vibrate(25)
+                                    Toast.makeText(context, "Copied message", Toast.LENGTH_SHORT).show()
                                 }
-                            }
+                            )
                         } else {
                             Box(modifier = Modifier.padding(vertical = 4.dp)) {
                                 EllaAssistantMessageCard(
@@ -910,6 +937,9 @@ fun AutonomousEllaOverlayContent(
                                         clipboard.setPrimaryClip(clip)
                                         AutonomousApp.deviceActionManager.vibrate(30)
                                         Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onRetry = {
+                                        AutonomousApp.coreEngine.retryMessage(msg)
                                     },
                                     onExecutePrompt = { p -> onExecuteCommand(p, null) }
                                 )
@@ -972,71 +1002,121 @@ fun AutonomousEllaOverlayContent(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
+                // In-HUD Media Picker Sheet (Phone)
+                OverlayMediaPickerSheet(
+                    visible = showMediaPickerSheet,
+                    onDismiss = { showMediaPickerSheet = false },
+                    onCaptureScreenNow = captureCleanScreenAttachment,
+                    onAttachPending = { AttachmentManager.setAttachment(it) },
+                    onBrowsePhotos = {
+                        onDismiss()
+                        AttachmentPickerActivity.launch(context, AttachmentPickerActivity.MODE_IMAGE)
+                    },
+                    onBrowseFiles = {
+                        onDismiss()
+                        AttachmentPickerActivity.launch(context, AttachmentPickerActivity.MODE_FILE)
+                    }
+                )
+
                 // 3. BOTTOM INPUT SECTION
                 OverlayBottomInputSection(
                     chatInputText = chatInputText,
                     onChatInputChange = { chatInputText = it },
+                    isVoiceInputVisible = isVoiceInputVisible,
                     isListeningToSpeech = helperListening,
+                    rmsDb = helperRmsDb,
                     isDictationMode = isDictationMode,
                     isExecuting = isExecuting,
                     gradientBorder = gradientBorder,
                     pulseGlow = pulseGlow,
                     pendingAttachment = pendingAttachment,
                     onRemoveAttachment = { AttachmentManager.clear() },
-                    onPickImage = {
-                        onDismiss()
-                        AttachmentPickerActivity.launch(context, AttachmentPickerActivity.MODE_IMAGE)
-                    },
-                    onPickFile = {
-                        onDismiss()
-                        AttachmentPickerActivity.launch(context, AttachmentPickerActivity.MODE_FILE)
-                    },
-                    onCaptureScreenAttachment = {
-                        coroutineScope.launch {
-                            val bmp = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                                AutonomousAccessibilityService.getInstance()?.captureScreenBitmap()
-                            }
-                            if (bmp != null) {
-                                AttachmentManager.setAttachment(
-                                    PendingAttachment(
-                                        uri = null,
-                                        displayName = "screen_capture.jpg",
-                                        mimeType = "image/jpeg",
-                                        sizeBytes = 0L,
-                                        bitmap = bmp
-                                    )
-                                )
-                            } else {
-                                Toast.makeText(context, "Enable Accessibility to capture screen", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    },
+                    onStopVoiceToText = stopVoiceToTextMode,
+                    onOpenMediaPicker = { showMediaPickerSheet = !showMediaPickerSheet },
                     onDictationToggle = startHudDictation,
                     onExecuteCommand = { cmd, att -> onExecuteCommand(cmd, att) },
                     onClearInput = { chatInputText = "" }
                 )
             }
 
-            // Chat History Sidebar Drawer for Phone
+            // Chat History Sidebar Drawer for Phone (per-chat sessions)
             ChatHistorySidebar(
                 isOpen = isHistoryOpen,
-                messages = chatMessages,
+                sessions = chatSessions,
+                currentSessionId = currentSessionId,
                 onClose = { isHistoryOpen = false },
-                onSelectMessage = { selectedMsg ->
+                onNewChat = {
+                    AutonomousApp.coreEngine.startNewChat()
                     isHistoryOpen = false
-                    if (selectedMsg.isUser) {
-                        AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
-                        keyboardController?.hide()
-                        onExecuteCommand(selectedMsg.text, null)
-                    }
                 },
-                onDeleteMessage = { id ->
-                    AutonomousApp.coreEngine.deleteChatMessage(id)
+                onSelectSession = { sessionId ->
+                    AutonomousApp.coreEngine.selectSession(sessionId)
+                    isHistoryOpen = false
+                },
+                onDeleteSession = { sessionId ->
+                    AutonomousApp.coreEngine.deleteSession(sessionId)
                 },
                 onClearAll = {
-                    AutonomousApp.coreEngine.clearChatHistory()
+                    AutonomousApp.coreEngine.clearAllSessions()
                     isHistoryOpen = false
                 }
+            )
+        }
+    }
+}
+
+@Composable
+fun UserMessageBubble(
+    text: String,
+    onCopy: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isHovered by interactionSource.collectIsHoveredAsState()
+    var copied by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .hoverable(interactionSource = interactionSource),
+        horizontalArrangement = Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = {
+                copied = true
+                onCopy()
+            },
+            modifier = Modifier.size(34.dp)
+        ) {
+            Icon(
+                imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                contentDescription = "Copy message",
+                tint = when {
+                    copied -> EmeraldSuccess
+                    isHovered -> Color.White
+                    else -> Color.White.copy(alpha = 0.42f)
+                },
+                modifier = Modifier.size(15.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.width(2.dp))
+
+        Box(
+            modifier = Modifier
+                .widthIn(max = 280.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(EllaBubbleUser)
+                .padding(horizontal = 14.dp, vertical = 9.dp)
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 14.sp
+                ),
+                color = Color.White
             )
         }
     }
@@ -1046,22 +1126,22 @@ fun AutonomousEllaOverlayContent(
 fun OverlayBottomInputSection(
     chatInputText: String,
     onChatInputChange: (String) -> Unit,
+    isVoiceInputVisible: Boolean,
     isListeningToSpeech: Boolean,
+    rmsDb: Float,
     isDictationMode: Boolean,
     isExecuting: Boolean,
     gradientBorder: Brush,
     pulseGlow: Float,
     pendingAttachment: PendingAttachment?,
     onRemoveAttachment: () -> Unit,
-    onPickImage: () -> Unit,
-    onPickFile: () -> Unit,
-    onCaptureScreenAttachment: () -> Unit,
+    onStopVoiceToText: () -> Unit,
+    onOpenMediaPicker: () -> Unit,
     onDictationToggle: () -> Unit,
     onExecuteCommand: (String, PendingAttachment?) -> Unit,
     onClearInput: () -> Unit
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current
-    var showAttachMenu by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1225,14 +1305,15 @@ fun OverlayBottomInputSection(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val canSend = chatInputText.isNotBlank() || pendingAttachment != null
-                val showWaveformDots = isListeningToSpeech && !isDictationMode && chatInputText.isBlank() && pendingAttachment == null
+                val showVoiceBars = isVoiceInputVisible && !isDictationMode && chatInputText.isBlank() && pendingAttachment == null
 
-                if (showWaveformDots) {
-                    VoiceSynthesizerDots(
-                        isListening = true,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(vertical = 12.dp)
+                if (showVoiceBars) {
+                    ListeningWaveformBars(
+                        isListening = isListeningToSpeech,
+                        rmsDb = rmsDb,
+                        statusLabel = if (isListeningToSpeech) "Listening • tap to type" else "Mic ready • tap to type",
+                        onStopToText = onStopVoiceToText,
+                        modifier = Modifier.weight(1f)
                     )
                 } else {
                     OutlinedTextField(
@@ -1327,58 +1408,20 @@ fun OverlayBottomInputSection(
 
                     Spacer(modifier = Modifier.width(2.dp))
 
-                    Box {
-                        IconButton(
-                            onClick = {
-                                keyboardController?.hide()
-                                AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
-                                showAttachMenu = true
-                            },
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Attach Photo or File",
-                                tint = Color(0xFF64748B),
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-
-                        DropdownMenu(
-                            expanded = showAttachMenu,
-                            onDismissRequest = { showAttachMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Photo / Image") },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Image, contentDescription = null)
-                                },
-                                onClick = {
-                                    showAttachMenu = false
-                                    onPickImage()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("File / Document") },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Description, contentDescription = null)
-                                },
-                                onClick = {
-                                    showAttachMenu = false
-                                    onPickFile()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Capture Screen") },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Screenshot, contentDescription = null)
-                                },
-                                onClick = {
-                                    showAttachMenu = false
-                                    onCaptureScreenAttachment()
-                                }
-                            )
-                        }
+                    IconButton(
+                        onClick = {
+                            keyboardController?.hide()
+                            AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
+                            onOpenMediaPicker()
+                        },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "Add Photo, Screen Capture, or File",
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
                 }
             }
@@ -1393,17 +1436,23 @@ fun EllaAssistantMessageCard(
     isSpeaking: Boolean,
     onToggleSpeak: () -> Unit,
     onCopy: () -> Unit,
+    onRetry: () -> Unit,
     onExecutePrompt: (String) -> Unit
 ) {
     var isThoughtOpen by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
+    val isErr = message.isError
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(24.dp))
-            .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(24.dp)),
-        color = Color.White.copy(alpha = 0.94f),
+            .border(
+                if (isErr) 1.5.dp else 1.dp,
+                if (isErr) RoseDanger.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.4f),
+                RoundedCornerShape(24.dp)
+            ),
+        color = if (isErr) Color(0xFFFFF1F2) else Color.White.copy(alpha = 0.94f),
         shadowElevation = 12.dp
     ) {
         Column(
@@ -1411,6 +1460,29 @@ fun EllaAssistantMessageCard(
                 .fillMaxWidth()
                 .padding(16.dp)
         ) {
+            if (isErr) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = "Request failed",
+                        tint = RoseDanger,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Request Failed",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        ),
+                        color = RoseDanger
+                    )
+                }
+            }
+
             // Main AI Response Text
             Text(
                 text = message.text,
@@ -1419,8 +1491,33 @@ fun EllaAssistantMessageCard(
                     lineHeight = 20.sp,
                     fontWeight = FontWeight.Normal
                 ),
-                color = Color(0xFF1E293B)
+                color = if (isErr) Color(0xFF881337) else Color(0xFF1E293B)
             )
+
+            if (isErr) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onRetry,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = RoseDanger,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Retry",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(8.dp))
 

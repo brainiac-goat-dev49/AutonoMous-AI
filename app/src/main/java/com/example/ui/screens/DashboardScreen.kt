@@ -9,6 +9,9 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FlashlightOn
@@ -53,6 +57,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircleFilled
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Speed
@@ -62,6 +67,8 @@ import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.VerticalAlignBottom
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -145,6 +152,8 @@ fun DashboardScreen(
     val isRecording by viewModel.isRecording.collectAsState()
     val recordingDuration by viewModel.recordingDuration.collectAsState()
     val chatMessages by viewModel.chatMessages.collectAsState()
+    val chatSessions by AutonomousApp.coreEngine.chatSessions.collectAsState()
+    val currentSessionId by AutonomousApp.coreEngine.currentSessionId.collectAsState()
 
     var textInput by remember { mutableStateOf("") }
     var copiedToClipboard by remember { mutableStateOf(false) }
@@ -860,11 +869,36 @@ fun DashboardScreen(
             ) {
                 chatMessages.takeLast(8).forEach { msg ->
                     if (msg.isUser) {
-                        // User message bubble
+                        // User message bubble with hover copy icon
+                        val bubbleInteraction = remember { MutableInteractionSource() }
+                        val isBubbleHovered by bubbleInteraction.collectIsHoveredAsState()
+                        var userCopied by remember { mutableStateOf(false) }
+
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .hoverable(interactionSource = bubbleInteraction),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
+                            IconButton(
+                                onClick = {
+                                    AutonomousApp.deviceActionManager.copyToClipboard(msg.text)
+                                    userCopied = true
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (userCopied) Icons.Default.Check else Icons.Default.ContentCopy,
+                                    contentDescription = "Copy message",
+                                    tint = when {
+                                        userCopied -> EmeraldSuccess
+                                        isBubbleHovered -> TextPrimary
+                                        else -> TextMuted.copy(alpha = 0.55f)
+                                    },
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp))
@@ -879,14 +913,20 @@ fun DashboardScreen(
                             }
                         }
                     } else {
-                        // AI Response Card
+                        // AI Response Card (error-aware with Retry button)
                         var showThought by remember { mutableStateOf(false) }
+                        val isErr = msg.isError
 
                         Card(
                             modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = DarkSurface),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isErr) RoseDanger.copy(alpha = 0.12f) else DarkSurface
+                            ),
                             shape = RoundedCornerShape(18.dp, 18.dp, 18.dp, 4.dp),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, DarkBorder)
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                if (isErr) RoseDanger.copy(alpha = 0.7f) else DarkBorder
+                            )
                         ) {
                             Column(modifier = Modifier.padding(14.dp)) {
                                 Row(
@@ -899,21 +939,23 @@ fun DashboardScreen(
                                             modifier = Modifier
                                                 .size(24.dp)
                                                 .clip(CircleShape)
-                                                .background(CyanPrimary.copy(alpha = 0.2f)),
+                                                .background(
+                                                    if (isErr) RoseDanger.copy(alpha = 0.22f) else CyanPrimary.copy(alpha = 0.2f)
+                                                ),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Default.AutoAwesome,
+                                                imageVector = if (isErr) Icons.Default.ErrorOutline else Icons.Default.AutoAwesome,
                                                 contentDescription = null,
-                                                tint = CyanPrimary,
+                                                tint = if (isErr) RoseDanger else CyanPrimary,
                                                 modifier = Modifier.size(13.dp)
                                             )
                                         }
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text(
-                                            text = "Autonomous Assistant",
+                                            text = if (isErr) "Request Failed" else "Autonomous Assistant",
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                            color = CyanPrimary
+                                            color = if (isErr) RoseDanger else CyanPrimary
                                         )
                                     }
 
@@ -958,6 +1000,22 @@ fun DashboardScreen(
                                         color = TextPrimary
                                     )
                                 )
+
+                                if (isErr) {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Button(
+                                        onClick = { AutonomousApp.coreEngine.retryMessage(msg) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = RoseDanger,
+                                            contentColor = Color.White
+                                        ),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Retry", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                }
 
                                 // Executed Actions Pill Row
                                 if (msg.actionsExecuted.isNotEmpty()) {
@@ -1208,22 +1266,25 @@ fun DashboardScreen(
             }
         }
 
-        // Chat History Slide-in Sidebar Drawer
+        // Chat History Slide-in Sidebar Drawer (per-chat sessions)
         ChatHistorySidebar(
             isOpen = isHistoryOpen,
-            messages = chatMessages,
+            sessions = chatSessions,
+            currentSessionId = currentSessionId,
             onClose = { isHistoryOpen = false },
-            onSelectMessage = { msg ->
+            onNewChat = {
+                AutonomousApp.coreEngine.startNewChat()
                 isHistoryOpen = false
-                if (msg.isUser) {
-                    viewModel.executeDirective(msg.text, AutonomousLog.SOURCE_DIRECT)
-                }
             },
-            onDeleteMessage = { id ->
-                viewModel.deleteChatMessage(id)
+            onSelectSession = { sessionId ->
+                AutonomousApp.coreEngine.selectSession(sessionId)
+                isHistoryOpen = false
+            },
+            onDeleteSession = { sessionId ->
+                AutonomousApp.coreEngine.deleteSession(sessionId)
             },
             onClearAll = {
-                viewModel.clearChatHistory()
+                AutonomousApp.coreEngine.clearAllSessions()
                 isHistoryOpen = false
             }
         )

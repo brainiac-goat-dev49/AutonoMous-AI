@@ -125,7 +125,18 @@ class AutonomousBackgroundService : Service() {
                 "AutonoMousAI:WakeWordListenerLock"
             )?.apply {
                 setReferenceCounted(false)
-                acquire(10 * 60 * 1000L) // Initial acquire with refresh
+                acquire(10 * 60 * 1000L)
+            }
+            // Periodically refresh the partial wake lock so wake word stays alive while screen is locked
+            serviceScope.launch(Dispatchers.Default) {
+                while (true) {
+                    kotlinx.coroutines.delay(9 * 60 * 1000L)
+                    if (AutonomousApp.preferencesManager.isWakeListenerEnabled) {
+                        try {
+                            wakeLock?.acquire(10 * 60 * 1000L)
+                        } catch (_: Exception) {}
+                    }
+                }
             }
         } catch (e: Exception) {
             Log.e(tag, "Failed to acquire wake lock: ${e.message}")
@@ -155,9 +166,15 @@ class AutonomousBackgroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_WAKE -> {
-                val current = AutonomousApp.preferencesManager.isWakeListenerEnabled
-                AutonomousApp.preferencesManager.isWakeListenerEnabled = !current
-                if (!current) {
+                // Respect the preference set by the caller (e.g. MainViewModel); only flip when invoked from notification
+                val fromNotification = intent.getBooleanExtra("FROM_NOTIFICATION", false)
+                val targetEnabled = if (fromNotification) {
+                    !AutonomousApp.preferencesManager.isWakeListenerEnabled
+                } else {
+                    AutonomousApp.preferencesManager.isWakeListenerEnabled
+                }
+                AutonomousApp.preferencesManager.isWakeListenerEnabled = targetEnabled
+                if (targetEnabled) {
                     startWakeListener()
                 } else {
                     stopWakeListener()
@@ -191,13 +208,18 @@ class AutonomousBackgroundService : Service() {
             },
             onCommandReceived = { command ->
                 Log.d(tag, "Voice command received in background: $command")
-                wakeScreenAndAlert()
-                serviceScope.launch(Dispatchers.IO) {
-                    AutonomousApp.coreEngine.executeDirective(
-                        prompt = command,
-                        source = AutonomousLog.SOURCE_VOICE,
-                        speakOutput = true
-                    )
+                val wakeWord = AutonomousApp.preferencesManager.wakeWord.lowercase().trim()
+                val lowerCmd = command.lowercase().trim()
+                // Only auto-execute commands in background when they aren't just the wake word itself
+                if (lowerCmd.isNotBlank() && lowerCmd != wakeWord && command.length >= 2) {
+                    wakeScreenAndAlert()
+                    serviceScope.launch(Dispatchers.IO) {
+                        AutonomousApp.coreEngine.executeDirective(
+                            prompt = command,
+                            source = AutonomousLog.SOURCE_VOICE,
+                            speakOutput = true
+                        )
+                    }
                 }
             }
         )
@@ -288,6 +310,7 @@ class AutonomousBackgroundService : Service() {
 
         val toggleWakeIntent = Intent(this, AutonomousBackgroundService::class.java).apply {
             action = ACTION_TOGGLE_WAKE
+            putExtra("FROM_NOTIFICATION", true)
         }
         val pendingWake = PendingIntent.getService(
             this,

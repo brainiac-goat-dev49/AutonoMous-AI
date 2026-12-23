@@ -12,7 +12,10 @@ data class HudChatMessage(
     val searchSources: List<String> = emptyList(),
     val thought: String? = null,
     val detectedButtons: List<DetectedButtonAction> = emptyList(),
-    val isAwaitingConfirmation: Boolean = false
+    val isAwaitingConfirmation: Boolean = false,
+    val sessionId: String = "default",
+    val isError: Boolean = false,
+    val retryPrompt: String? = null
 )
 
 fun HudChatMessage.toEntity(): ChatMessageEntity {
@@ -39,7 +42,10 @@ fun HudChatMessage.toEntity(): ChatMessageEntity {
         searchSourcesJson = searchJson,
         thought = thought,
         detectedButtonsJson = buttonsArr.toString(),
-        isAwaitingConfirmation = isAwaitingConfirmation
+        isAwaitingConfirmation = isAwaitingConfirmation,
+        sessionId = sessionId,
+        isError = isError,
+        retryPrompt = retryPrompt
     )
 }
 
@@ -93,6 +99,9 @@ fun ChatMessageEntity.toHudChatMessage(): HudChatMessage {
         searchSources = searchList,
         thought = thought,
         detectedButtons = buttonsList,
-        isAwaitingConfirmation = isAwaitingConfirmation
+        isAwaitingConfirmation = isAwaitingConfirmation,
+        sessionId = sessionId,
+        isError = isError,
+        retryPrompt = retryPrompt
     )
 }

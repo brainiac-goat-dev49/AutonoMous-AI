@@ -15,10 +15,12 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
     private val tasksTrigger = MutableStateFlow(0L)
     private val logsTrigger = MutableStateFlow(0L)
     private val chatTrigger = MutableStateFlow(0L)
+    private val sessionsTrigger = MutableStateFlow(0L)
+    private val memoryTrigger = MutableStateFlow(0L)
 
     companion object {
         private const val DATABASE_NAME = "autonomous_ai_database"
-        private const val DATABASE_VERSION = 2
+        private const val DATABASE_VERSION = 3
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -66,22 +68,73 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
                 searchSourcesJson TEXT NOT NULL,
                 thought TEXT,
                 detectedButtonsJson TEXT NOT NULL,
-                isAwaitingConfirmation INTEGER NOT NULL
+                isAwaitingConfirmation INTEGER NOT NULL,
+                sessionId TEXT NOT NULL DEFAULT 'default',
+                isError INTEGER NOT NULL DEFAULT 0,
+                retryPrompt TEXT
+            )
+        """)
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                createdAt INTEGER NOT NULL,
+                updatedAt INTEGER NOT NULL
+            )
+        """)
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS memory_bank (
+                id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                category TEXT NOT NULL,
+                content TEXT NOT NULL,
+                isEnabled INTEGER NOT NULL DEFAULT 1,
+                createdAt INTEGER NOT NULL,
+                updatedAt INTEGER NOT NULL
             )
         """)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS scheduled_tasks")
-        db.execSQL("DROP TABLE IF EXISTS autonomous_logs")
-        db.execSQL("DROP TABLE IF EXISTS chat_history")
-        onCreate(db)
+        if (oldVersion < 3) {
+            try {
+                db.execSQL("ALTER TABLE chat_history ADD COLUMN sessionId TEXT NOT NULL DEFAULT 'default'")
+            } catch (_: Exception) {}
+            try {
+                db.execSQL("ALTER TABLE chat_history ADD COLUMN isError INTEGER NOT NULL DEFAULT 0")
+            } catch (_: Exception) {}
+            try {
+                db.execSQL("ALTER TABLE chat_history ADD COLUMN retryPrompt TEXT")
+            } catch (_: Exception) {}
+            db.execSQL("""
+                CREATE TABLE IF NOT EXISTS chat_sessions (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    title TEXT NOT NULL,
+                    createdAt INTEGER NOT NULL,
+                    updatedAt INTEGER NOT NULL
+                )
+            """)
+            db.execSQL("""
+                CREATE TABLE IF NOT EXISTS memory_bank (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                    category TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    isEnabled INTEGER NOT NULL DEFAULT 1,
+                    createdAt INTEGER NOT NULL,
+                    updatedAt INTEGER NOT NULL
+                )
+            """)
+            // Seed a session record if old chat messages exist
+            try {
+                val now = System.currentTimeMillis()
+                db.execSQL(
+                    "INSERT OR IGNORE INTO chat_sessions (id, title, createdAt, updatedAt) VALUES ('default', 'Previous Chat', ?, ?)",
+                    arrayOf(now, now)
+                )
+            } catch (_: Exception) {}
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS scheduled_tasks")
-        db.execSQL("DROP TABLE IF EXISTS autonomous_logs")
-        db.execSQL("DROP TABLE IF EXISTS chat_history")
         onCreate(db)
     }
 
@@ -304,6 +357,26 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         }
     }
 
+    private fun readChatMessage(cursor: android.database.Cursor): ChatMessageEntity {
+        val sessionIdx = cursor.getColumnIndex("sessionId")
+        val errIdx = cursor.getColumnIndex("isError")
+        val retryIdx = cursor.getColumnIndex("retryPrompt")
+        return ChatMessageEntity(
+            id = cursor.getString(cursor.getColumnIndexOrThrow("id")),
+            isUser = cursor.getInt(cursor.getColumnIndexOrThrow("isUser")) == 1,
+            text = cursor.getString(cursor.getColumnIndexOrThrow("text")),
+            timestamp = cursor.getLong(cursor.getColumnIndexOrThrow("timestamp")),
+            actionsExecutedJson = cursor.getString(cursor.getColumnIndexOrThrow("actionsExecutedJson")),
+            searchSourcesJson = cursor.getString(cursor.getColumnIndexOrThrow("searchSourcesJson")),
+            thought = cursor.getString(cursor.getColumnIndexOrThrow("thought")),
+            detectedButtonsJson = cursor.getString(cursor.getColumnIndexOrThrow("detectedButtonsJson")),
+            isAwaitingConfirmation = cursor.getInt(cursor.getColumnIndexOrThrow("isAwaitingConfirmation")) == 1,
+            sessionId = if (sessionIdx >= 0 && !cursor.isNull(sessionIdx)) cursor.getString(sessionIdx) else "default",
+            isError = errIdx >= 0 && cursor.getInt(errIdx) == 1,
+            retryPrompt = if (retryIdx >= 0 && !cursor.isNull(retryIdx)) cursor.getString(retryIdx) else null
+        )
+    }
+
     private val chatDaoInstance = object : ChatDao {
         override fun getAllMessages(): Flow<List<ChatMessageEntity>> {
             return chatTrigger.map {
@@ -311,19 +384,23 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
                 val db = dbHelper.readableDatabase
                 db.rawQuery("SELECT * FROM chat_history ORDER BY timestamp ASC", null).use { cursor ->
                     while (cursor.moveToNext()) {
-                        list.add(
-                            ChatMessageEntity(
-                                id = cursor.getString(cursor.getColumnIndexOrThrow("id")),
-                                isUser = cursor.getInt(cursor.getColumnIndexOrThrow("isUser")) == 1,
-                                text = cursor.getString(cursor.getColumnIndexOrThrow("text")),
-                                timestamp = cursor.getLong(cursor.getColumnIndexOrThrow("timestamp")),
-                                actionsExecutedJson = cursor.getString(cursor.getColumnIndexOrThrow("actionsExecutedJson")),
-                                searchSourcesJson = cursor.getString(cursor.getColumnIndexOrThrow("searchSourcesJson")),
-                                thought = cursor.getString(cursor.getColumnIndexOrThrow("thought")),
-                                detectedButtonsJson = cursor.getString(cursor.getColumnIndexOrThrow("detectedButtonsJson")),
-                                isAwaitingConfirmation = cursor.getInt(cursor.getColumnIndexOrThrow("isAwaitingConfirmation")) == 1
-                            )
-                        )
+                        list.add(readChatMessage(cursor))
+                    }
+                }
+                list
+            }
+        }
+
+        override fun getMessagesForSession(sessionId: String): Flow<List<ChatMessageEntity>> {
+            return chatTrigger.map {
+                val list = mutableListOf<ChatMessageEntity>()
+                val db = dbHelper.readableDatabase
+                db.rawQuery(
+                    "SELECT * FROM chat_history WHERE sessionId = ? ORDER BY timestamp ASC",
+                    arrayOf(sessionId)
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        list.add(readChatMessage(cursor))
                     }
                 }
                 list
@@ -336,19 +413,7 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
                 val db = dbHelper.readableDatabase
                 db.rawQuery("SELECT * FROM chat_history ORDER BY timestamp DESC LIMIT ?", arrayOf(limit.toString())).use { cursor ->
                     while (cursor.moveToNext()) {
-                        list.add(
-                            ChatMessageEntity(
-                                id = cursor.getString(cursor.getColumnIndexOrThrow("id")),
-                                isUser = cursor.getInt(cursor.getColumnIndexOrThrow("isUser")) == 1,
-                                text = cursor.getString(cursor.getColumnIndexOrThrow("text")),
-                                timestamp = cursor.getLong(cursor.getColumnIndexOrThrow("timestamp")),
-                                actionsExecutedJson = cursor.getString(cursor.getColumnIndexOrThrow("actionsExecutedJson")),
-                                searchSourcesJson = cursor.getString(cursor.getColumnIndexOrThrow("searchSourcesJson")),
-                                thought = cursor.getString(cursor.getColumnIndexOrThrow("thought")),
-                                detectedButtonsJson = cursor.getString(cursor.getColumnIndexOrThrow("detectedButtonsJson")),
-                                isAwaitingConfirmation = cursor.getInt(cursor.getColumnIndexOrThrow("isAwaitingConfirmation")) == 1
-                            )
-                        )
+                        list.add(readChatMessage(cursor))
                     }
                 }
                 list
@@ -367,6 +432,9 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
                 put("thought", message.thought)
                 put("detectedButtonsJson", message.detectedButtonsJson)
                 put("isAwaitingConfirmation", if (message.isAwaitingConfirmation) 1 else 0)
+                put("sessionId", message.sessionId)
+                put("isError", if (message.isError) 1 else 0)
+                put("retryPrompt", message.retryPrompt)
             }
             db.insertWithOnConflict("chat_history", null, values, SQLiteDatabase.CONFLICT_REPLACE)
             chatTrigger.value = System.currentTimeMillis()
@@ -378,14 +446,163 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
             chatTrigger.value = System.currentTimeMillis()
         }
 
+        override suspend fun deleteMessagesForSession(sessionId: String) {
+            val db = dbHelper.writableDatabase
+            db.delete("chat_history", "sessionId = ?", arrayOf(sessionId))
+            chatTrigger.value = System.currentTimeMillis()
+        }
+
         override suspend fun clearAllMessages() {
             val db = dbHelper.writableDatabase
             db.delete("chat_history", null, null)
             chatTrigger.value = System.currentTimeMillis()
+        }
+
+        override fun getAllSessions(): Flow<List<ChatSession>> {
+            return kotlinx.coroutines.flow.combine(sessionsTrigger, chatTrigger) { _, _ ->
+                val list = mutableListOf<ChatSession>()
+                val db = dbHelper.readableDatabase
+                db.rawQuery(
+                    """
+                    SELECT s.id, s.title, s.createdAt, s.updatedAt,
+                           (SELECT COUNT(*) FROM chat_history m WHERE m.sessionId = s.id) AS msgCount,
+                           (SELECT m.text FROM chat_history m WHERE m.sessionId = s.id ORDER BY m.timestamp DESC LIMIT 1) AS lastText
+                    FROM chat_sessions s
+                    ORDER BY s.updatedAt DESC
+                    """.trimIndent(),
+                    null
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        list.add(
+                            ChatSession(
+                                id = cursor.getString(0),
+                                title = cursor.getString(1),
+                                createdAt = cursor.getLong(2),
+                                updatedAt = cursor.getLong(3),
+                                messageCount = cursor.getInt(4),
+                                lastMessagePreview = if (cursor.isNull(5)) "" else cursor.getString(5)
+                            )
+                        )
+                    }
+                }
+                list
+            }
+        }
+
+        override suspend fun upsertSession(session: ChatSession) {
+            val db = dbHelper.writableDatabase
+            val values = ContentValues().apply {
+                put("id", session.id)
+                put("title", session.title)
+                put("createdAt", session.createdAt)
+                put("updatedAt", session.updatedAt)
+            }
+            db.insertWithOnConflict("chat_sessions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            sessionsTrigger.value = System.currentTimeMillis()
+        }
+
+        override suspend fun deleteSession(sessionId: String) {
+            val db = dbHelper.writableDatabase
+            db.delete("chat_history", "sessionId = ?", arrayOf(sessionId))
+            db.delete("chat_sessions", "id = ?", arrayOf(sessionId))
+            chatTrigger.value = System.currentTimeMillis()
+            sessionsTrigger.value = System.currentTimeMillis()
+        }
+
+        override suspend fun clearAllSessions() {
+            val db = dbHelper.writableDatabase
+            db.delete("chat_history", null, null)
+            db.delete("chat_sessions", null, null)
+            chatTrigger.value = System.currentTimeMillis()
+            sessionsTrigger.value = System.currentTimeMillis()
+        }
+    }
+
+    private val memoryDaoInstance = object : MemoryDao {
+        override fun getAllMemories(): Flow<List<MemoryEntry>> {
+            return memoryTrigger.map {
+                val list = mutableListOf<MemoryEntry>()
+                val db = dbHelper.readableDatabase
+                db.rawQuery("SELECT * FROM memory_bank ORDER BY updatedAt DESC", null).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        list.add(
+                            MemoryEntry(
+                                id = cursor.getLong(cursor.getColumnIndexOrThrow("id")),
+                                category = cursor.getString(cursor.getColumnIndexOrThrow("category")),
+                                content = cursor.getString(cursor.getColumnIndexOrThrow("content")),
+                                isEnabled = cursor.getInt(cursor.getColumnIndexOrThrow("isEnabled")) == 1,
+                                createdAt = cursor.getLong(cursor.getColumnIndexOrThrow("createdAt")),
+                                updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updatedAt"))
+                            )
+                        )
+                    }
+                }
+                list
+            }
+        }
+
+        override suspend fun getEnabledMemories(): List<MemoryEntry> {
+            val list = mutableListOf<MemoryEntry>()
+            val db = dbHelper.readableDatabase
+            db.rawQuery("SELECT * FROM memory_bank WHERE isEnabled = 1 ORDER BY updatedAt DESC", null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    list.add(
+                        MemoryEntry(
+                            id = cursor.getLong(cursor.getColumnIndexOrThrow("id")),
+                            category = cursor.getString(cursor.getColumnIndexOrThrow("category")),
+                            content = cursor.getString(cursor.getColumnIndexOrThrow("content")),
+                            isEnabled = true,
+                            createdAt = cursor.getLong(cursor.getColumnIndexOrThrow("createdAt")),
+                            updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updatedAt"))
+                        )
+                    )
+                }
+            }
+            return list
+        }
+
+        override suspend fun insertMemory(entry: MemoryEntry): Long {
+            val db = dbHelper.writableDatabase
+            val now = System.currentTimeMillis()
+            val values = ContentValues().apply {
+                put("category", entry.category)
+                put("content", entry.content.trim())
+                put("isEnabled", if (entry.isEnabled) 1 else 0)
+                put("createdAt", now)
+                put("updatedAt", now)
+            }
+            val id = db.insert("memory_bank", null, values)
+            memoryTrigger.value = System.currentTimeMillis()
+            return id
+        }
+
+        override suspend fun updateMemory(entry: MemoryEntry) {
+            val db = dbHelper.writableDatabase
+            val values = ContentValues().apply {
+                put("category", entry.category)
+                put("content", entry.content.trim())
+                put("isEnabled", if (entry.isEnabled) 1 else 0)
+                put("updatedAt", System.currentTimeMillis())
+            }
+            db.update("memory_bank", values, "id = ?", arrayOf(entry.id.toString()))
+            memoryTrigger.value = System.currentTimeMillis()
+        }
+
+        override suspend fun deleteMemoryById(id: Long) {
+            val db = dbHelper.writableDatabase
+            db.delete("memory_bank", "id = ?", arrayOf(id.toString()))
+            memoryTrigger.value = System.currentTimeMillis()
+        }
+
+        override suspend fun clearAllMemories() {
+            val db = dbHelper.writableDatabase
+            db.delete("memory_bank", null, null)
+            memoryTrigger.value = System.currentTimeMillis()
         }
     }
 
     fun taskDao(): TaskDao = taskDaoInstance
     fun logDao(): LogDao = logDaoInstance
     fun chatDao(): ChatDao = chatDaoInstance
+    fun memoryDao(): MemoryDao = memoryDaoInstance
 }

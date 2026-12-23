@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
@@ -50,6 +52,7 @@ import androidx.core.content.ContextCompat
 import com.example.ui.MainViewModel
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.LogsScreen
+import com.example.ui.screens.MemoryBankScreen
 import com.example.ui.screens.SchedulerScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VisionToolsScreen
@@ -63,10 +66,11 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 
 enum class NavigationTab(val label: String, val icon: ImageVector) {
-    DASHBOARD("Core HUD", Icons.Default.Hub),
-    SCHEDULER("Schedule", Icons.Default.Schedule),
+    DASHBOARD("HUD", Icons.Default.Hub),
+    MEMORY("Memory", Icons.Default.Psychology),
+    SCHEDULER("Tasks", Icons.Default.Schedule),
     LOGS("Logs", Icons.Default.Terminal),
-    VISION_TOOLS("Vision/Tools", Icons.Default.CameraAlt),
+    VISION_TOOLS("Tools", Icons.Default.CameraAlt),
     SETTINGS("Config", Icons.Default.Settings)
 }
 
@@ -76,6 +80,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
         enableEdgeToEdge()
 
         setContent {
@@ -141,6 +155,7 @@ class MainActivity : ComponentActivity() {
                         Crossfade(targetState = currentTab, label = "tab_crossfade") { tabIndex ->
                             when (NavigationTab.entries.getOrElse(tabIndex) { NavigationTab.DASHBOARD }) {
                                 NavigationTab.DASHBOARD -> DashboardScreen(viewModel = viewModel)
+                                NavigationTab.MEMORY -> MemoryBankScreen()
                                 NavigationTab.SCHEDULER -> SchedulerScreen(viewModel = viewModel)
                                 NavigationTab.LOGS -> LogsScreen(viewModel = viewModel)
                                 NavigationTab.VISION_TOOLS -> VisionToolsScreen(viewModel = viewModel)

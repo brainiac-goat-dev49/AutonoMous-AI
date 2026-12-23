@@ -14,5 +14,8 @@ data class ChatMessageEntity(
     val searchSourcesJson: String,
     val thought: String?,
     val detectedButtonsJson: String,
-    val isAwaitingConfirmation: Boolean
+    val isAwaitingConfirmation: Boolean,
+    val sessionId: String = "default",
+    val isError: Boolean = false,
+    val retryPrompt: String? = null
 )

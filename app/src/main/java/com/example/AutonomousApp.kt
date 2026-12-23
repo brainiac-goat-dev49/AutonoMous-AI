@@ -27,7 +27,7 @@ class AutonomousApp : Application() {
         const val CHANNEL_VOICE_HUD = "channel_autonomous_voice_hud"
 
         val database by lazy { AppDatabase.getDatabase(instance) }
-        val repository by lazy { AutonomousRepository(database.taskDao(), database.logDao(), database.chatDao()) }
+        val repository by lazy { AutonomousRepository(database.taskDao(), database.logDao(), database.chatDao(), database.memoryDao()) }
         val preferencesManager by lazy { PreferencesManager(instance) }
         val deviceActionManager by lazy { DeviceActionManager(instance) }
         val screenRecorderManager by lazy { ScreenRecorderManager(instance) }

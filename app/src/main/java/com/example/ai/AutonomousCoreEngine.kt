@@ -9,8 +9,10 @@ import android.os.Build
 import android.util.Log
 import com.example.data.AutonomousLog
 import com.example.data.AutonomousRepository
+import com.example.data.ChatSession
 import com.example.data.DetectedButtonAction
 import com.example.data.HudChatMessage
+import com.example.data.MemoryEntry
 import com.example.data.PreferencesManager
 import com.example.data.ScheduledTask
 import com.example.device.DeviceActionManager
@@ -21,12 +23,14 @@ import com.example.service.AutonomousAccessibilityService
 import com.example.service.AutonomousOverlayService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.UUID
 
 class AutonomousCoreEngine(
     private val context: Context,
@@ -72,14 +76,40 @@ class AutonomousCoreEngine(
     private val _chatMessages = MutableStateFlow<List<HudChatMessage>>(emptyList())
     val chatMessages: StateFlow<List<HudChatMessage>> = _chatMessages.asStateFlow()
 
+    private val _chatSessions = MutableStateFlow<List<ChatSession>>(emptyList())
+    val chatSessions: StateFlow<List<ChatSession>> = _chatSessions.asStateFlow()
+
+    private val _currentSessionId = MutableStateFlow(preferencesManager.activeSessionId.ifBlank { "default" })
+    val currentSessionId: StateFlow<String> = _currentSessionId.asStateFlow()
+
+    private var sessionObserverJob: Job? = null
+
     init {
         engineScope.launch {
-            repository.allChatMessages.collect { messages ->
+            repository.allSessions.collect { sessions ->
+                _chatSessions.value = sessions
+            }
+        }
+        observeSession(_currentSessionId.value)
+    }
+
+    private fun observeSession(sessionId: String) {
+        sessionObserverJob?.cancel()
+        sessionObserverJob = engineScope.launch {
+            repository.messagesForSession(sessionId).collect { messages ->
                 if (messages.isEmpty()) {
                     val initialGreeting = HudChatMessage(
+                        sessionId = sessionId,
                         isUser = false,
-                        text = "Hello! I am your autonomous AI companion. Give me any instruction—I can interact with your apps, type and tap on screen, record, search contacts, or manage device settings with full agency.",
-                        actionsExecuted = listOf("Autonomous Core Ready", "Screen Perception Active")
+                        text = "Hello! I am your autonomous AI companion. Give me any instruction—I can interact with your apps, type and tap on screen, remember facts in Memory Bank, or manage device settings.",
+                        actionsExecuted = listOf("Autonomous Core Ready", "Memory Bank Linked")
+                    )
+                    repository.upsertSession(
+                        ChatSession(
+                            id = sessionId,
+                            title = "New Chat",
+                            updatedAt = System.currentTimeMillis()
+                        )
                     )
                     repository.insertChatMessage(initialGreeting)
                 } else {
@@ -89,12 +119,67 @@ class AutonomousCoreEngine(
         }
     }
 
-    fun clearChatHistory() {
+    fun startNewChat() {
+        val newId = "chat_${UUID.randomUUID().toString().take(8)}"
+        preferencesManager.activeSessionId = newId
+        _currentSessionId.value = newId
+        _chatMessages.value = emptyList()
         engineScope.launch {
-            repository.clearAllChatMessages()
+            repository.upsertSession(
+                ChatSession(
+                    id = newId,
+                    title = "New Chat",
+                    createdAt = System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            observeSession(newId)
+        }
+    }
+
+    fun selectSession(sessionId: String) {
+        if (sessionId == _currentSessionId.value) return
+        preferencesManager.activeSessionId = sessionId
+        _currentSessionId.value = sessionId
+        observeSession(sessionId)
+    }
+
+    fun deleteSession(sessionId: String) {
+        engineScope.launch {
+            repository.deleteSession(sessionId)
+            if (sessionId == _currentSessionId.value) {
+                val remaining = _chatSessions.value.firstOrNull { it.id != sessionId }
+                if (remaining != null) {
+                    selectSession(remaining.id)
+                } else {
+                    startNewChat()
+                }
+            }
+        }
+    }
+
+    fun clearAllSessions() {
+        engineScope.launch {
+            repository.clearAllSessions()
+            startNewChat()
+        }
+    }
+
+    fun clearChatHistory() {
+        val sessionId = _currentSessionId.value
+        engineScope.launch {
+            repository.deleteMessagesForSession(sessionId)
+            repository.upsertSession(
+                ChatSession(
+                    id = sessionId,
+                    title = "New Chat",
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
             val resetGreeting = HudChatMessage(
+                sessionId = sessionId,
                 isUser = false,
-                text = "Chat history cleared. I'm ready for your next instruction."
+                text = "Chat cleared. I'm ready for your next instruction."
             )
             repository.insertChatMessage(resetGreeting)
         }
@@ -108,8 +193,26 @@ class AutonomousCoreEngine(
     }
 
     fun addChatMessage(msg: HudChatMessage) {
+        val withSession = if (msg.sessionId.isBlank()) msg.copy(sessionId = _currentSessionId.value) else msg
         engineScope.launch {
-            repository.insertChatMessage(msg)
+            repository.insertChatMessage(withSession)
+        }
+    }
+
+    fun retryMessage(errorMsg: HudChatMessage) {
+        val promptToRetry = errorMsg.retryPrompt?.takeIf { it.isNotBlank() } ?: run {
+            val msgs = _chatMessages.value
+            val idx = msgs.indexOfFirst { it.id == errorMsg.id }
+            if (idx > 0) msgs.subList(0, idx).lastOrNull { it.isUser }?.text else null
+        } ?: return
+
+        engineScope.launch {
+            repository.deleteChatMessageById(errorMsg.id)
+            executeDirective(
+                prompt = promptToRetry,
+                source = AutonomousLog.SOURCE_DIRECT,
+                speakOutput = true
+            )
         }
     }
 
@@ -157,12 +260,30 @@ class AutonomousCoreEngine(
         attachmentBytes: ByteArray? = null,
         attachmentMimeType: String? = null
     ): AutonomousAIResult {
+        val activeSessionId = _currentSessionId.value
+        val existingUserMessages = _chatMessages.value.any { it.isUser && it.sessionId == activeSessionId }
         val userMsg = HudChatMessage(
+            sessionId = activeSessionId,
             isUser = true,
             text = prompt,
             timestamp = System.currentTimeMillis()
         )
         repository.insertChatMessage(userMsg)
+        // Auto-title session on the first user message
+        val existingSession = _chatSessions.value.firstOrNull { it.id == activeSessionId }
+        val sessionTitle = if (!existingUserMessages || existingSession == null || existingSession.title == "New Chat") {
+            prompt.trim().replace("\n", " ").take(42).ifBlank { "New Chat" }
+        } else {
+            existingSession.title
+        }
+        repository.upsertSession(
+            ChatSession(
+                id = activeSessionId,
+                title = sessionTitle,
+                createdAt = existingSession?.createdAt ?: System.currentTimeMillis(),
+                updatedAt = System.currentTimeMillis()
+            )
+        )
 
         cancelRequested = false
         _isExecuting.value = true
@@ -218,6 +339,17 @@ class AutonomousCoreEngine(
                 "No modal buttons detected"
             }
 
+            val enabledMemories = try {
+                repository.getEnabledMemories()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val memoryContext = if (enabledMemories.isNotEmpty()) {
+                enabledMemories.joinToString("\n") { "- [${it.category}] ${it.content}" }
+            } else {
+                "None saved yet. Use SAVE_MEMORY whenever the user shares lasting personal preferences, contacts, or routines."
+            }
+
             val deviceContext = """
                 Iteration: $iteration / $maxSafetyIterations
                 Time: ${telemetry.formattedTime}
@@ -234,6 +366,8 @@ class AutonomousCoreEngine(
                 Accessibility Enabled: ${deviceActionManager.isAccessibilityEnabled()}
                 Contacts Permission: ${deviceActionManager.contactsHelper.hasContactsPermission()}
                 Direct Call Permission: ${deviceActionManager.contactsHelper.hasCallPhonePermission()}
+                USER MEMORY BANK (Persistent Facts — always respect without re-asking):
+                $memoryContext
                 $buttonsContext
                 Active Screen Content:
                 $a11ySummary
@@ -680,6 +814,23 @@ class AutonomousCoreEngine(
                                 executedActionsLog.add("Saved note to clipboard")
                             }
                         }
+                        "SAVE_MEMORY", "REMEMBER", "ADD_MEMORY" -> {
+                            val content = (action.params["content"] as? String
+                                ?: action.params["fact"] as? String
+                                ?: action.params["memory"] as? String ?: "").trim()
+                            val category = (action.params["category"] as? String ?: "Personal").trim()
+                                .ifBlank { "Personal" }
+                            if (content.isNotBlank()) {
+                                repository.insertMemory(
+                                    MemoryEntry(
+                                        category = category,
+                                        content = content,
+                                        isEnabled = true
+                                    )
+                                )
+                                executedActionsLog.add("Saved to Memory ($category): ${content.take(40)}")
+                            }
+                        }
                         "SCHEDULE_TASK", "SCHEDULE" -> {
                             val title = action.params["title"] as? String ?: "Autonomous Scheduled Task"
                             val directive = action.params["prompt"] as? String ?: prompt
@@ -756,8 +907,9 @@ class AutonomousCoreEngine(
 
         _lastResult.value = result
 
-        // Record AI response into HUD chat history
+        // Record AI response into HUD chat history (current session)
         val aiMsg = HudChatMessage(
+            sessionId = activeSessionId,
             isUser = false,
             text = result.text,
             timestamp = System.currentTimeMillis(),
@@ -765,9 +917,19 @@ class AutonomousCoreEngine(
             searchSources = result.searchSources,
             thought = result.thought,
             detectedButtons = lastDetectedButtons,
-            isAwaitingConfirmation = lastDetectedButtons.any { it.isModalAction } && !result.isGoalCompleted
+            isAwaitingConfirmation = lastDetectedButtons.any { it.isModalAction } && !result.isGoalCompleted,
+            isError = result.isError,
+            retryPrompt = if (result.isError) prompt else null
         )
         repository.insertChatMessage(aiMsg)
+        repository.upsertSession(
+            ChatSession(
+                id = activeSessionId,
+                title = sessionTitle,
+                createdAt = existingSession?.createdAt ?: System.currentTimeMillis(),
+                updatedAt = System.currentTimeMillis()
+            )
+        )
 
         _currentStatusMessage.value = if (executedActionsLog.isNotEmpty()) {
             "Completed • ${executedActionsLog.size} actions performed"
