@@ -31,7 +31,9 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Layers
@@ -51,7 +53,9 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -60,6 +64,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -92,9 +97,7 @@ import com.example.ui.theme.RoseDanger
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -115,6 +118,7 @@ fun SettingsScreen(
     var isApiKeyVisible by remember { mutableStateOf(false) }
 
     var testStatusMessage by remember { mutableStateOf<String?>(null) }
+    var testStatusSuccess by remember { mutableStateOf<Boolean?>(null) }
     var isTestingConnection by remember { mutableStateOf(false) }
 
     var wakeWord by remember { mutableStateOf(prefs.wakeWord) }
@@ -123,9 +127,17 @@ fun SettingsScreen(
     var isAutoActions by remember { mutableStateOf(prefs.isAutoActionsEnabled) }
     var isTtsEnabled by remember { mutableStateOf(prefs.isTtsEnabled) }
     var ttsEngine by remember { mutableStateOf(prefs.ttsEngine) }
-    var geminiVoiceName by remember { mutableStateOf(prefs.geminiVoiceName) }
+    var geminiVoiceName by remember {
+        mutableStateOf(
+            if (prefs.geminiVoiceName.equals("Orpheus", ignoreCase = true)) "Orus" else prefs.geminiVoiceName
+        )
+    }
     var ttsPitch by remember { mutableFloatStateOf(prefs.ttsPitch) }
     var ttsSpeed by remember { mutableFloatStateOf(prefs.ttsSpeed) }
+
+    val offlineTtsState by tts.onnxTtsEngine.state.collectAsState()
+    val ttsStatusMessage by tts.lastStatusMessage.collectAsState()
+    val ttsStatusSuccess by tts.lastStatusSuccess.collectAsState()
 
     val hasOverlayPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
 
@@ -421,10 +433,10 @@ fun SettingsScreen(
 
                 val availableModels = when (aiPlatform) {
                     PreferencesManager.PLATFORM_GEMINI -> listOf(
-                        "gemini-3.8-flash",
-                        "gemini-3.6-flash",
-                        "gemini-3.5-flash-lite",
-                        "gemini-3.1-flash-lite"
+                        "gemini-2.5-flash",
+                        "gemini-2.5-flash-lite",
+                        "gemini-2.0-flash",
+                        "gemini-3.6-flash"
                     )
                     else -> listOf(
                         "gpt-4o",
@@ -555,22 +567,21 @@ fun SettingsScreen(
                     onClick = {
                         isTestingConnection = true
                         testStatusMessage = null
+                        testStatusSuccess = null
                         coroutineScope.launch {
-                            val startMs = System.currentTimeMillis()
-                            val testRes = withContext(Dispatchers.IO) {
-                                AutonomousApp.geminiService.processAutonomousDirective(
-                                    prompt = "Test status and latency check",
-                                    deviceContext = "Settings Diagnostics Test",
-                                    isThinkingMode = false,
-                                    platform = aiPlatform,
-                                    model = selectedModel,
-                                    customApiKey = customApiKey,
-                                    customEndpoint = customEndpoint
-                                )
-                            }
-                            val duration = System.currentTimeMillis() - startMs
+                            val result = AutonomousApp.geminiService.testModelConnection(
+                                platform = aiPlatform,
+                                model = selectedModel,
+                                customApiKey = customApiKey,
+                                customEndpoint = customEndpoint
+                            )
                             isTestingConnection = false
-                            testStatusMessage = "Response received in ${duration}ms: ${testRes.text.take(80)}"
+                            testStatusSuccess = result.success
+                            testStatusMessage = if (result.success) {
+                                "✓ ${result.message} (${result.latencyMs}ms)"
+                            } else {
+                                "✗ ${result.message} (${result.latencyMs}ms)"
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -587,7 +598,7 @@ fun SettingsScreen(
                             strokeWidth = 2.dp
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Verifying Intelligence Model...")
+                        Text("Verifying ${selectedModel}...")
                     } else {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -599,7 +610,14 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = testStatusMessage ?: "",
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, color = EmeraldSuccess)
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 11.sp,
+                            color = when (testStatusSuccess) {
+                                true -> EmeraldSuccess
+                                false -> RoseDanger
+                                null -> TextSecondary
+                            }
+                        )
                     )
                 }
             }
@@ -938,9 +956,10 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FilterChip(
                             selected = ttsEngine == PreferencesManager.TTS_ENGINE_GEMINI,
@@ -948,9 +967,24 @@ fun SettingsScreen(
                                 ttsEngine = PreferencesManager.TTS_ENGINE_GEMINI
                                 prefs.ttsEngine = PreferencesManager.TTS_ENGINE_GEMINI
                             },
-                            label = { Text("Gemini Cloud Neural TTS", fontSize = 11.sp) },
+                            label = { Text("Gemini Cloud TTS", fontSize = 11.sp) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = CyanPrimary,
+                                selectedLabelColor = DarkBackground,
+                                containerColor = DarkSurfaceHighlight,
+                                labelColor = TextSecondary
+                            )
+                        )
+
+                        FilterChip(
+                            selected = ttsEngine == PreferencesManager.TTS_ENGINE_OFFLINE_NEURAL,
+                            onClick = {
+                                ttsEngine = PreferencesManager.TTS_ENGINE_OFFLINE_NEURAL
+                                prefs.ttsEngine = PreferencesManager.TTS_ENGINE_OFFLINE_NEURAL
+                            },
+                            label = { Text("Offline Neural (HF)", fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = EmeraldSuccess,
                                 selectedLabelColor = DarkBackground,
                                 containerColor = DarkSurfaceHighlight,
                                 labelColor = TextSecondary
@@ -963,7 +997,7 @@ fun SettingsScreen(
                                 ttsEngine = PreferencesManager.TTS_ENGINE_SYSTEM
                                 prefs.ttsEngine = PreferencesManager.TTS_ENGINE_SYSTEM
                             },
-                            label = { Text("System Offline Voice", fontSize = 11.sp) },
+                            label = { Text("System Voice", fontSize = 11.sp) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PurpleAccent,
                                 selectedLabelColor = DarkBackground,
@@ -985,13 +1019,13 @@ fun SettingsScreen(
 
                         val geminiVoices = listOf(
                             Triple("Puck", "Energetic Male", "⚡"),
-                            Triple("Charon", "Deep Baritone Male", "🎙️"),
+                            Triple("Charon", "Deep Baritone", "🎙️"),
                             Triple("Kore", "Firm & Calm Female", "✨"),
                             Triple("Fenrir", "Resonant Male", "🐺"),
                             Triple("Aoede", "Soft & Warm Female", "🎵"),
-                            Triple("Zephyr", "Bright & Friendly Male", "🌬️"),
-                            Triple("Orpheus", "Melodic Male", "🎻"),
-                            Triple("Leda", "Clear Female", "🌟")
+                            Triple("Zephyr", "Bright & Friendly", "🌬️"),
+                            Triple("Orus", "Clear & Firm Male", "🎻"),
+                            Triple("Leda", "Youthful Female", "🌟")
                         )
 
                         FlowRow(
@@ -1016,6 +1050,118 @@ fun SettingsScreen(
                                         labelColor = TextSecondary
                                     )
                                 )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Uses your Custom API Key (or app env key) with 24kHz PCM-to-WAV playback.",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                            color = TextMuted
+                        )
+                    } else if (ttsEngine == PreferencesManager.TTS_ENGINE_OFFLINE_NEURAL) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(DarkBackground)
+                                .border(
+                                    1.dp,
+                                    if (offlineTtsState.isDownloaded) EmeraldSuccess.copy(alpha = 0.6f) else DarkBorder,
+                                    RoundedCornerShape(12.dp)
+                                )
+                                .padding(12.dp)
+                        ) {
+                            Column {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "MMS-TTS English (Quantized ONNX)",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = TextPrimary
+                                        )
+                                        Text(
+                                            text = "Free, fast, 100% offline HuggingFace voice model",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                            color = TextSecondary
+                                        )
+                                    }
+                                    if (offlineTtsState.isDownloaded && !offlineTtsState.isDownloading) {
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = "Downloaded",
+                                            tint = EmeraldSuccess,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(8.dp))
+
+                                Text(
+                                    text = offlineTtsState.statusMessage,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                    color = when {
+                                        offlineTtsState.errorMessage != null -> RoseDanger
+                                        offlineTtsState.isDownloaded -> EmeraldSuccess
+                                        else -> TextSecondary
+                                    }
+                                )
+
+                                if (offlineTtsState.isDownloading) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    LinearProgressIndicator(
+                                        progress = { offlineTtsState.downloadProgress.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = EmeraldSuccess,
+                                        trackColor = DarkSurfaceHighlight
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = { tts.onnxTtsEngine.cancelDownload() },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Cancel Download", color = RoseDanger, fontSize = 12.sp)
+                                    }
+                                } else if (!offlineTtsState.isDownloaded) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Button(
+                                        onClick = {
+                                            coroutineScope.launch {
+                                                tts.onnxTtsEngine.downloadModel()
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = EmeraldSuccess,
+                                            contentColor = DarkBackground
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Download Voice Model (~36 MB)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                } else {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = {
+                                            coroutineScope.launch {
+                                                tts.onnxTtsEngine.deleteModel()
+                                            }
+                                        },
+                                        border = BorderStroke(1.dp, RoseDanger.copy(alpha = 0.6f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = null, tint = RoseDanger, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Remove Downloaded Model", color = RoseDanger, fontSize = 12.sp)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1058,10 +1204,13 @@ fun SettingsScreen(
 
                     Button(
                         onClick = {
-                            val sampleMsg = if (ttsEngine == PreferencesManager.TTS_ENGINE_GEMINI) {
-                                "AutonoMous AI Gemini voice $geminiVoiceName active and ready."
-                            } else {
-                                "AutonoMous AI system offline voice active and operational."
+                            val sampleMsg = when (ttsEngine) {
+                                PreferencesManager.TTS_ENGINE_GEMINI ->
+                                    "AutonoMous AI Gemini voice $geminiVoiceName active and ready."
+                                PreferencesManager.TTS_ENGINE_OFFLINE_NEURAL ->
+                                    "AutonoMous AI offline neural voice active and ready."
+                                else ->
+                                    "AutonoMous AI system offline voice active and operational."
                             }
                             tts.speak(sampleMsg, ttsPitch, ttsSpeed)
                         },
@@ -1073,7 +1222,24 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (ttsEngine == PreferencesManager.TTS_ENGINE_GEMINI) "Test $geminiVoiceName Gemini Voice" else "Test System Voice Audio")
+                        Text(
+                            when (ttsEngine) {
+                                PreferencesManager.TTS_ENGINE_GEMINI -> "Test $geminiVoiceName Gemini Voice"
+                                PreferencesManager.TTS_ENGINE_OFFLINE_NEURAL -> "Test Offline Neural Voice"
+                                else -> "Test System Voice Audio"
+                            }
+                        )
+                    }
+
+                    if (!ttsStatusMessage.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = ttsStatusMessage ?: "",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 11.sp,
+                                color = if (ttsStatusSuccess == true) EmeraldSuccess else AmberWarning
+                            )
+                        )
                     }
                 }
             }

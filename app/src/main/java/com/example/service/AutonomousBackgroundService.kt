@@ -94,25 +94,23 @@ class AutonomousBackgroundService : Service() {
         }
         setupSpeechHelper()
         observeScheduler()
-        observeTtsState()
+        observeMicCoordinator()
     }
 
-    private fun observeTtsState() {
+    private fun observeMicCoordinator() {
         serviceScope.launch {
-            AutonomousApp.ttsManager.isSpeaking.collectLatest { speaking ->
-                if (speaking) {
-                    Log.d(tag, "AI is speaking aloud. Pausing background mic to prevent feedback/echo.")
-                    speechHelper?.pauseForOtherApp()
-                } else {
-                    if (AutonomousApp.preferencesManager.isWakeListenerEnabled) {
-                        val hasAudio = androidx.core.content.ContextCompat.checkSelfPermission(
-                            this@AutonomousBackgroundService,
-                            android.Manifest.permission.RECORD_AUDIO
-                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                        if (hasAudio) {
-                            Log.d(tag, "AI finished speaking. Resuming background wake listener.")
-                            startWakeListener()
-                        }
+            com.example.device.MicSessionCoordinator.observeBackgroundAllowed().collectLatest { allowed ->
+                if (!allowed) {
+                    Log.d(tag, "Mic busy (HUD/Dictation/AppVoice/TTS/Call). Pausing background wake listener.")
+                    speechHelper?.pause()
+                } else if (AutonomousApp.preferencesManager.isWakeListenerEnabled) {
+                    val hasAudio = androidx.core.content.ContextCompat.checkSelfPermission(
+                        this@AutonomousBackgroundService,
+                        android.Manifest.permission.RECORD_AUDIO
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    if (hasAudio) {
+                        Log.d(tag, "Mic clear. Resuming background wake listener.")
+                        startWakeListener()
                     }
                 }
             }
@@ -214,6 +212,12 @@ class AutonomousBackgroundService : Service() {
         if (!hasAudio) {
             Log.w(tag, "Record audio permission not granted yet. Wake listener in standby.")
             updateNotification("Active in background | Standby (Mic permission required)")
+            return
+        }
+
+        if (!com.example.device.MicSessionCoordinator.canBackgroundWakeListen()) {
+            Log.d(tag, "Skipping wake listener start because mic is reserved by HUD/Dictation/TTS/Call.")
+            updateNotification("Active in background | Mic paused (in use)")
             return
         }
 

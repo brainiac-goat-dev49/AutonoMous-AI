@@ -145,7 +145,9 @@ class AutonomousCoreEngine(
         prompt: String,
         source: String,
         speakOutput: Boolean = true,
-        bitmap: Bitmap? = null
+        bitmap: Bitmap? = null,
+        attachmentBytes: ByteArray? = null,
+        attachmentMimeType: String? = null
     ): AutonomousAIResult {
         val userMsg = HudChatMessage(
             isUser = true,
@@ -240,7 +242,9 @@ class AutonomousCoreEngine(
                 model = preferencesManager.selectedModel,
                 customApiKey = preferencesManager.customApiKey,
                 customEndpoint = preferencesManager.customApiEndpoint,
-                isNetworkAvailable = telemetry.isNetworkConnected
+                isNetworkAvailable = telemetry.isNetworkConnected,
+                attachmentBytes = if (iteration == 1) attachmentBytes else null,
+                attachmentMimeType = if (iteration == 1) attachmentMimeType else null
             )
             finalAiResult = aiResult
 

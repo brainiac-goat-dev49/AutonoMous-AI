@@ -123,7 +123,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             onCommandReceived = { cmd ->
                 _voicePartialText.value = cmd
                 _isVoiceListening.value = false
+                com.example.device.MicSessionCoordinator.setAppVoiceActive(false)
                 executeDirective(cmd, AutonomousLog.SOURCE_VOICE)
+            },
+            onPartialText = { partial ->
+                _voicePartialText.value = partial
+            },
+            onSessionFinished = {
+                _isVoiceListening.value = false
+                com.example.device.MicSessionCoordinator.setAppVoiceActive(false)
             }
         )
     }
@@ -199,6 +207,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startVoiceInput() {
+        com.example.device.MicSessionCoordinator.setAppVoiceActive(true)
         _isVoiceListening.value = true
         interactiveSpeechHelper?.startListening(continuous = false)
     }
@@ -206,6 +215,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun stopVoiceInput() {
         _isVoiceListening.value = false
         interactiveSpeechHelper?.stopListening()
+        com.example.device.MicSessionCoordinator.setAppVoiceActive(false)
     }
 
     fun executeDirective(

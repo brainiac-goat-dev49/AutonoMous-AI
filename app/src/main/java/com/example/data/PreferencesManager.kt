@@ -35,6 +35,7 @@ class PreferencesManager(context: Context) {
         const val PLATFORM_OPENAI = "OPENAI"
         const val DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
         const val TTS_ENGINE_GEMINI = "GEMINI"
+        const val TTS_ENGINE_OFFLINE_NEURAL = "OFFLINE_NEURAL"
         const val TTS_ENGINE_SYSTEM = "SYSTEM"
         const val DEFAULT_GEMINI_VOICE = "Kore"
     }

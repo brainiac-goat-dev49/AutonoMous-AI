@@ -36,91 +36,287 @@ data class AutonomousAction(
     val params: Map<String, Any> = emptyMap()
 )
 
+data class TtsAudioResult(
+    val audioBytes: ByteArray? = null,
+    val mimeType: String = "",
+    val modelUsed: String = "",
+    val errorMessage: String? = null
+)
+
+data class ConnectionTestResult(
+    val success: Boolean,
+    val latencyMs: Long,
+    val modelUsed: String,
+    val message: String,
+    val httpCode: Int? = null
+)
+
 class GeminiService {
 
     private val tag = "GeminiService"
-    
-    // Fast timeouts so offline / poor connectivity fails over to local neural engine instantly
+
+    // Fast timeouts so offline / poor connectivity fails over cleanly
     private val client = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    // Longer read timeout specifically for neural audio synthesis
+    private val ttsClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun generateSpeechTtsAudio(text: String, voiceName: String = "Kore"): ByteArray? = withContext(Dispatchers.IO) {
-        val apiKey = BuildConfig.GEMINI_API_KEY
-        if (apiKey.isBlank() || apiKey == "MY_GEMINI_API_KEY") return@withContext null
+    suspend fun testModelConnection(
+        platform: String,
+        model: String,
+        customApiKey: String,
+        customEndpoint: String
+    ): ConnectionTestResult = withContext(Dispatchers.IO) {
+        val startMs = System.currentTimeMillis()
+        val effectiveApiKey = customApiKey.trim().ifBlank { BuildConfig.GEMINI_API_KEY.trim() }
 
-        val model = "gemini-2.5-flash-preview-tts"
-        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+        if (effectiveApiKey.isBlank() || effectiveApiKey == "MY_GEMINI_API_KEY") {
+            return@withContext ConnectionTestResult(
+                success = false,
+                latencyMs = System.currentTimeMillis() - startMs,
+                modelUsed = model,
+                message = "No API key configured. Enter your ${if (platform.equals("OPENAI", true)) "OpenAI" else "Gemini"} API key above."
+            )
+        }
 
-        try {
-            val rootJson = JSONObject()
-
-            val contentsArray = JSONArray()
-            val contentObj = JSONObject()
-            val partsArray = JSONArray()
-            partsArray.put(JSONObject().apply {
-                put("text", "Say naturally: $text")
-            })
-            contentObj.put("parts", partsArray)
-            contentsArray.put(contentObj)
-            rootJson.put("contents", contentsArray)
-
-            val genConfig = JSONObject().apply {
-                val modalities = JSONArray()
-                modalities.put("AUDIO")
-                put("responseModalities", modalities)
-
-                val speechConfig = JSONObject().apply {
-                    val voiceConfig = JSONObject().apply {
-                        val prebuiltVoiceConfig = JSONObject().apply {
-                            put("voiceName", voiceName)
-                        }
-                        put("prebuiltVoiceConfig", prebuiltVoiceConfig)
-                    }
-                    put("voiceConfig", voiceConfig)
+        if (platform.equals("OPENAI", ignoreCase = true)) {
+            val openAiModel = if (model.isNotBlank() && !model.contains("gemini", ignoreCase = true)) model else "gpt-4o-mini"
+            val endpoint = customEndpoint.trim().ifBlank { "https://api.openai.com/v1/chat/completions" }
+            return@withContext try {
+                val root = JSONObject().apply {
+                    put("model", openAiModel)
+                    put("max_tokens", 12)
+                    put("messages", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("role", "user")
+                            put("content", "Reply with only: OK")
+                        })
+                    })
                 }
-                put("speechConfig", speechConfig)
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .addHeader("Authorization", "Bearer $effectiveApiKey")
+                    .post(root.toString().toRequestBody(jsonMediaType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string() ?: ""
+                    val elapsed = System.currentTimeMillis() - startMs
+                    if (resp.isSuccessful) {
+                        val reply = try {
+                            JSONObject(body)
+                                .optJSONArray("choices")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("message")
+                                ?.optString("content", "OK")
+                                ?.trim()
+                                .orEmpty()
+                        } catch (_: Exception) {
+                            "OK"
+                        }
+                        ConnectionTestResult(true, elapsed, openAiModel, "Connected to $openAiModel: \"$reply\"", resp.code)
+                    } else {
+                        val err = extractApiErrorMessage(body, resp.code)
+                        ConnectionTestResult(false, elapsed, openAiModel, "HTTP ${resp.code}: $err", resp.code)
+                    }
+                }
+            } catch (e: Exception) {
+                ConnectionTestResult(
+                    success = false,
+                    latencyMs = System.currentTimeMillis() - startMs,
+                    modelUsed = openAiModel,
+                    message = e.message ?: "Network error contacting OpenAI endpoint"
+                )
             }
-            rootJson.put("generationConfig", genConfig)
+        }
 
-            val requestBody = rootJson.toString().toRequestBody(jsonMediaType)
-            val request = Request.Builder()
+        // Google Gemini lightweight ping
+        val targetModel = if (model.isNotBlank() && model.contains("gemini", ignoreCase = true)) {
+            model.trim()
+        } else {
+            "gemini-2.5-flash"
+        }
+        val endpoint = if (customEndpoint.isNotBlank()) {
+            val base = customEndpoint.trim()
+            if (base.contains("?key=")) base else "$base?key=$effectiveApiKey"
+        } else {
+            "https://generativelanguage.googleapis.com/v1beta/models/$targetModel:generateContent?key=$effectiveApiKey"
+        }
+
+        return@withContext try {
+            val root = JSONObject().apply {
+                put("contents", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("parts", JSONArray().apply {
+                            put(JSONObject().put("text", "Reply with only: OK"))
+                        })
+                    })
+                })
+                put("generationConfig", JSONObject().apply {
+                    put("maxOutputTokens", 12)
+                    put("temperature", 0.0)
+                })
+            }
+            val req = Request.Builder()
                 .url(endpoint)
-                .post(requestBody)
+                .post(root.toString().toRequestBody(jsonMediaType))
                 .build()
 
-            val response = client.newCall(request).execute()
-            val responseBody = response.body?.string() ?: ""
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string() ?: ""
+                val elapsed = System.currentTimeMillis() - startMs
+                if (resp.isSuccessful) {
+                    val reply = try {
+                        JSONObject(body)
+                            .optJSONArray("candidates")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("content")
+                            ?.optJSONArray("parts")
+                            ?.optJSONObject(0)
+                            ?.optString("text", "OK")
+                            ?.trim()
+                            .orEmpty()
+                    } catch (_: Exception) {
+                        "OK"
+                    }
+                    ConnectionTestResult(
+                        success = true,
+                        latencyMs = elapsed,
+                        modelUsed = targetModel,
+                        message = "Connected to $targetModel: \"${reply.ifBlank { "OK" }}\"",
+                        httpCode = resp.code
+                    )
+                } else {
+                    val err = extractApiErrorMessage(body, resp.code)
+                    ConnectionTestResult(
+                        success = false,
+                        latencyMs = elapsed,
+                        modelUsed = targetModel,
+                        message = "HTTP ${resp.code}: $err",
+                        httpCode = resp.code
+                    )
+                }
+            }
+        } catch (e: UnknownHostException) {
+            ConnectionTestResult(false, System.currentTimeMillis() - startMs, targetModel, "No internet connection / DNS unreachable.")
+        } catch (e: SocketTimeoutException) {
+            ConnectionTestResult(false, System.currentTimeMillis() - startMs, targetModel, "Connection timed out.")
+        } catch (e: Exception) {
+            ConnectionTestResult(false, System.currentTimeMillis() - startMs, targetModel, e.message ?: "Network error")
+        }
+    }
 
-            if (response.isSuccessful && responseBody.isNotBlank()) {
-                val root = JSONObject(responseBody)
-                val candidates = root.optJSONArray("candidates")
-                val firstCandidate = candidates?.optJSONObject(0)
-                val content = firstCandidate?.optJSONObject("content")
-                val parts = content?.optJSONArray("parts")
-                if (parts != null) {
-                    for (i in 0 until parts.length()) {
-                        val part = parts.optJSONObject(i)
-                        val inlineData = part?.optJSONObject("inlineData")
-                        if (inlineData != null) {
-                            val dataStr = inlineData.optString("data", "")
-                            if (dataStr.isNotBlank()) {
-                                return@withContext Base64.decode(dataStr, Base64.DEFAULT)
+    private fun extractApiErrorMessage(body: String, httpCode: Int): String {
+        return try {
+            val json = JSONObject(body)
+            val msg = json.optJSONObject("error")?.optString("message").orEmpty()
+            msg.ifBlank { body.take(140).ifBlank { "HTTP error $httpCode" } }
+        } catch (_: Exception) {
+            body.take(140).ifBlank { "HTTP error $httpCode" }
+        }
+    }
+
+    suspend fun generateSpeechTtsAudio(
+        text: String,
+        voiceName: String = "Kore",
+        customApiKey: String = ""
+    ): TtsAudioResult = withContext(Dispatchers.IO) {
+        val apiKey = customApiKey.trim()
+            .ifBlank { AutonomousApp.preferencesManager.customApiKey.trim() }
+            .ifBlank { BuildConfig.GEMINI_API_KEY.trim() }
+
+        if (apiKey.isBlank() || apiKey == "MY_GEMINI_API_KEY") {
+            return@withContext TtsAudioResult(
+                errorMessage = "No Gemini API key configured in Settings"
+            )
+        }
+
+        // Normalize legacy invalid voice name ("Orpheus" -> "Orus")
+        val resolvedVoice = if (voiceName.equals("Orpheus", ignoreCase = true)) "Orus" else voiceName
+        val candidateTtsModels = listOf(
+            "gemini-2.5-flash-preview-tts",
+            "gemini-2.5-pro-preview-tts"
+        )
+
+        var lastError = "TTS request failed"
+
+        for (model in candidateTtsModels) {
+            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+            try {
+                val rootJson = JSONObject().apply {
+                    put("contents", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("parts", JSONArray().apply {
+                                put(JSONObject().put("text", text.take(1200)))
+                            })
+                        })
+                    })
+                    put("generationConfig", JSONObject().apply {
+                        put("responseModalities", JSONArray().apply { put("AUDIO") })
+                        put("speechConfig", JSONObject().apply {
+                            put("voiceConfig", JSONObject().apply {
+                                put("prebuiltVoiceConfig", JSONObject().apply {
+                                    put("voiceName", resolvedVoice)
+                                })
+                            })
+                        })
+                    })
+                }
+
+                val request = Request.Builder()
+                    .url(endpoint)
+                    .post(rootJson.toString().toRequestBody(jsonMediaType))
+                    .build()
+
+                ttsClient.newCall(request).execute().use { response ->
+                    val responseBody = response.body?.string() ?: ""
+                    if (response.isSuccessful && responseBody.isNotBlank()) {
+                        val root = JSONObject(responseBody)
+                        val parts = root.optJSONArray("candidates")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("content")
+                            ?.optJSONArray("parts")
+                        if (parts != null) {
+                            for (i in 0 until parts.length()) {
+                                val inlineData = parts.optJSONObject(i)?.optJSONObject("inlineData")
+                                if (inlineData != null) {
+                                    val dataStr = inlineData.optString("data", "")
+                                    val mimeType = inlineData.optString("mimeType", "audio/L16;codec=pcm;rate=24000")
+                                    if (dataStr.isNotBlank()) {
+                                        val decoded = Base64.decode(dataStr, Base64.DEFAULT)
+                                        if (decoded.isNotEmpty()) {
+                                            return@withContext TtsAudioResult(
+                                                audioBytes = decoded,
+                                                mimeType = mimeType,
+                                                modelUsed = model
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
+                        lastError = "No audio data returned by $model"
+                    } else {
+                        lastError = "HTTP ${response.code}: ${extractApiErrorMessage(responseBody, response.code)}"
+                        Log.w(tag, "Gemini TTS ($model) failed: $lastError")
                     }
                 }
-            } else {
-                Log.w(tag, "Gemini TTS call failed with code ${response.code}: ${responseBody.take(150)}")
+            } catch (e: Exception) {
+                lastError = e.message ?: "Network error during TTS"
+                Log.w(tag, "Gemini TTS ($model) exception: $lastError")
             }
-        } catch (e: Exception) {
-            Log.w(tag, "Gemini TTS request exception: ${e.message}")
         }
-        return@withContext null
+
+        TtsAudioResult(errorMessage = lastError)
     }
 
     suspend fun processAutonomousDirective(
@@ -129,12 +325,14 @@ class GeminiService {
         isThinkingMode: Boolean = false,
         bitmap: Bitmap? = null,
         platform: String = "GEMINI",
-        model: String = "gemini-3.6-flash",
+        model: String = "gemini-2.5-flash",
         customApiKey: String = "",
         customEndpoint: String = "",
-        isNetworkAvailable: Boolean = true
+        isNetworkAvailable: Boolean = true,
+        attachmentBytes: ByteArray? = null,
+        attachmentMimeType: String? = null
     ): AutonomousAIResult = withContext(Dispatchers.IO) {
-        val effectiveApiKey = if (customApiKey.isNotBlank()) customApiKey else BuildConfig.GEMINI_API_KEY
+        val effectiveApiKey = if (customApiKey.isNotBlank()) customApiKey.trim() else BuildConfig.GEMINI_API_KEY.trim()
         if (effectiveApiKey.isBlank() || effectiveApiKey == "MY_GEMINI_API_KEY") {
             Log.e(tag, "No active API key configured.")
             return@withContext AutonomousAIResult(
@@ -147,7 +345,7 @@ class GeminiService {
 
         // 1. OpenAI / Custom compatible API
         if (platform.equals("OPENAI", ignoreCase = true)) {
-            val key = if (customApiKey.isNotBlank()) customApiKey else BuildConfig.GEMINI_API_KEY
+            val key = effectiveApiKey
             val openAiModel = if (model.isNotBlank() && !model.contains("gemini")) model else "gpt-4o-mini"
             val endpoint = if (customEndpoint.isNotBlank()) customEndpoint else "https://api.openai.com/v1/chat/completions"
             
@@ -175,11 +373,11 @@ class GeminiService {
         }
 
         // 2. Google Gemini API
-        // Fast candidate model list
-        val candidateModels = if (model.isNotBlank() && model.contains("gemini")) {
-            listOf(model, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite").distinct()
+        val defaultModels = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-3.6-flash")
+        val candidateModels = if (model.isNotBlank() && model.contains("gemini", ignoreCase = true)) {
+            (listOf(model.trim()) + defaultModels).distinct()
         } else {
-            listOf("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+            defaultModels
         }
 
         var lastError = "Unknown error"
@@ -192,8 +390,10 @@ class GeminiService {
                     deviceContext = deviceContext,
                     isThinkingMode = isThinkingMode,
                     bitmap = bitmap,
-                    enableSearchGrounding = true,
-                    customEndpoint = customEndpoint
+                    enableSearchGrounding = attachmentBytes == null,
+                    customEndpoint = customEndpoint,
+                    attachmentBytes = attachmentBytes,
+                    attachmentMimeType = attachmentMimeType
                 )
 
                 if (result != null) {
@@ -209,7 +409,9 @@ class GeminiService {
                     isThinkingMode = isThinkingMode,
                     bitmap = bitmap,
                     enableSearchGrounding = false,
-                    customEndpoint = customEndpoint
+                    customEndpoint = customEndpoint,
+                    attachmentBytes = attachmentBytes,
+                    attachmentMimeType = attachmentMimeType
                 )
 
                 if (retryResult != null) {
@@ -237,7 +439,9 @@ class GeminiService {
         isThinkingMode: Boolean,
         bitmap: Bitmap?,
         enableSearchGrounding: Boolean,
-        customEndpoint: String = ""
+        customEndpoint: String = "",
+        attachmentBytes: ByteArray? = null,
+        attachmentMimeType: String? = null
     ): AutonomousAIResult? {
         val endpoint = if (customEndpoint.isNotBlank()) {
             if (customEndpoint.contains("?key=")) customEndpoint else "$customEndpoint?key=$apiKey"
@@ -344,6 +548,16 @@ class GeminiService {
                         })
                     })
                 }
+            }
+
+            if (attachmentBytes != null && attachmentBytes.isNotEmpty() && !attachmentMimeType.isNullOrBlank()) {
+                val base64File = Base64.encodeToString(attachmentBytes, Base64.NO_WRAP)
+                partsArray.put(JSONObject().apply {
+                    put("inlineData", JSONObject().apply {
+                        put("mimeType", attachmentMimeType)
+                        put("data", base64File)
+                    })
+                })
             }
 
             contentObj.put("parts", partsArray)

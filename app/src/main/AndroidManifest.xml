@@ -59,6 +59,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name="com.example.ui.AttachmentPickerActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name="com.example.service.AutonomousAccessibilityService"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
