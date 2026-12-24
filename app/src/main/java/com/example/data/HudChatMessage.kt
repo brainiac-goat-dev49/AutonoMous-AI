@@ -3,6 +3,29 @@ package com.example.data
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class AutonomousStep(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val phase: String = PHASE_THINK,
+    val title: String,
+    val detail: String = "",
+    val status: String = STATUS_DONE,
+    val timestamp: Long = System.currentTimeMillis()
+) {
+    companion object {
+        const val PHASE_THINK = "THINK"
+        const val PHASE_OBSERVE = "OBSERVE"
+        const val PHASE_ACT = "ACT"
+        const val PHASE_WAIT = "WAIT"
+        const val PHASE_ASK = "ASK"
+        const val PHASE_OFFLINE = "OFFLINE"
+
+        const val STATUS_RUNNING = "RUNNING"
+        const val STATUS_WAITING = "WAITING"
+        const val STATUS_DONE = "DONE"
+        const val STATUS_FAILED = "FAILED"
+    }
+}
+
 data class HudChatMessage(
     val id: String = java.util.UUID.randomUUID().toString(),
     val isUser: Boolean,
@@ -15,7 +38,10 @@ data class HudChatMessage(
     val isAwaitingConfirmation: Boolean = false,
     val sessionId: String = "default",
     val isError: Boolean = false,
-    val retryPrompt: String? = null
+    val retryPrompt: String? = null,
+    val steps: List<AutonomousStep> = emptyList(),
+    val followUpOptions: List<String> = emptyList(),
+    val isStreaming: Boolean = false
 )
 
 fun HudChatMessage.toEntity(): ChatMessageEntity {
@@ -33,6 +59,20 @@ fun HudChatMessage.toEntity(): ChatMessageEntity {
         }
         buttonsArr.put(obj)
     }
+    val stepsArr = JSONArray()
+    for (s in steps) {
+        stepsArr.put(
+            JSONObject().apply {
+                put("id", s.id)
+                put("phase", s.phase)
+                put("title", s.title)
+                put("detail", s.detail)
+                put("status", s.status)
+                put("timestamp", s.timestamp)
+            }
+        )
+    }
+    val followUpsJson = JSONArray(followUpOptions).toString()
     return ChatMessageEntity(
         id = id,
         isUser = isUser,
@@ -45,7 +85,9 @@ fun HudChatMessage.toEntity(): ChatMessageEntity {
         isAwaitingConfirmation = isAwaitingConfirmation,
         sessionId = sessionId,
         isError = isError,
-        retryPrompt = retryPrompt
+        retryPrompt = retryPrompt,
+        stepsJson = stepsArr.toString(),
+        followUpOptionsJson = followUpsJson
     )
 }
 
@@ -90,6 +132,37 @@ fun ChatMessageEntity.toHudChatMessage(): HudChatMessage {
         }
     } catch (_: Exception) {}
 
+    val stepsList = mutableListOf<AutonomousStep>()
+    try {
+        if (stepsJson.isNotBlank()) {
+            val arr = JSONArray(stepsJson)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                stepsList.add(
+                    AutonomousStep(
+                        id = obj.optString("id", java.util.UUID.randomUUID().toString()),
+                        phase = obj.optString("phase", AutonomousStep.PHASE_THINK),
+                        title = obj.optString("title", "Step"),
+                        detail = obj.optString("detail", ""),
+                        status = obj.optString("status", AutonomousStep.STATUS_DONE),
+                        timestamp = obj.optLong("timestamp", timestamp)
+                    )
+                )
+            }
+        }
+    } catch (_: Exception) {}
+
+    val followUpList = mutableListOf<String>()
+    try {
+        if (followUpOptionsJson.isNotBlank()) {
+            val arr = JSONArray(followUpOptionsJson)
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "").trim()
+                if (item.isNotBlank()) followUpList.add(item)
+            }
+        }
+    } catch (_: Exception) {}
+
     return HudChatMessage(
         id = id,
         isUser = isUser,
@@ -102,6 +175,9 @@ fun ChatMessageEntity.toHudChatMessage(): HudChatMessage {
         isAwaitingConfirmation = isAwaitingConfirmation,
         sessionId = sessionId,
         isError = isError,
-        retryPrompt = retryPrompt
+        retryPrompt = retryPrompt,
+        steps = stepsList,
+        followUpOptions = followUpList,
+        isStreaming = false
     )
 }

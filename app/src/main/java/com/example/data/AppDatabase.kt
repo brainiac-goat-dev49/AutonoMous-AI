@@ -20,7 +20,7 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
 
     companion object {
         private const val DATABASE_NAME = "autonomous_ai_database"
-        private const val DATABASE_VERSION = 3
+        private const val DATABASE_VERSION = 4
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
@@ -71,7 +71,9 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
                 isAwaitingConfirmation INTEGER NOT NULL,
                 sessionId TEXT NOT NULL DEFAULT 'default',
                 isError INTEGER NOT NULL DEFAULT 0,
-                retryPrompt TEXT
+                retryPrompt TEXT,
+                stepsJson TEXT NOT NULL DEFAULT '[]',
+                followUpOptionsJson TEXT NOT NULL DEFAULT '[]'
             )
         """)
         db.execSQL("""
@@ -130,6 +132,14 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
                     "INSERT OR IGNORE INTO chat_sessions (id, title, createdAt, updatedAt) VALUES ('default', 'Previous Chat', ?, ?)",
                     arrayOf(now, now)
                 )
+            } catch (_: Exception) {}
+        }
+        if (oldVersion < 4) {
+            try {
+                db.execSQL("ALTER TABLE chat_history ADD COLUMN stepsJson TEXT NOT NULL DEFAULT '[]'")
+            } catch (_: Exception) {}
+            try {
+                db.execSQL("ALTER TABLE chat_history ADD COLUMN followUpOptionsJson TEXT NOT NULL DEFAULT '[]'")
             } catch (_: Exception) {}
         }
     }
@@ -361,6 +371,8 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         val sessionIdx = cursor.getColumnIndex("sessionId")
         val errIdx = cursor.getColumnIndex("isError")
         val retryIdx = cursor.getColumnIndex("retryPrompt")
+        val stepsIdx = cursor.getColumnIndex("stepsJson")
+        val followUpsIdx = cursor.getColumnIndex("followUpOptionsJson")
         return ChatMessageEntity(
             id = cursor.getString(cursor.getColumnIndexOrThrow("id")),
             isUser = cursor.getInt(cursor.getColumnIndexOrThrow("isUser")) == 1,
@@ -373,7 +385,9 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
             isAwaitingConfirmation = cursor.getInt(cursor.getColumnIndexOrThrow("isAwaitingConfirmation")) == 1,
             sessionId = if (sessionIdx >= 0 && !cursor.isNull(sessionIdx)) cursor.getString(sessionIdx) else "default",
             isError = errIdx >= 0 && cursor.getInt(errIdx) == 1,
-            retryPrompt = if (retryIdx >= 0 && !cursor.isNull(retryIdx)) cursor.getString(retryIdx) else null
+            retryPrompt = if (retryIdx >= 0 && !cursor.isNull(retryIdx)) cursor.getString(retryIdx) else null,
+            stepsJson = if (stepsIdx >= 0 && !cursor.isNull(stepsIdx)) cursor.getString(stepsIdx) else "[]",
+            followUpOptionsJson = if (followUpsIdx >= 0 && !cursor.isNull(followUpsIdx)) cursor.getString(followUpsIdx) else "[]"
         )
     }
 
@@ -435,6 +449,8 @@ class AppDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
                 put("sessionId", message.sessionId)
                 put("isError", if (message.isError) 1 else 0)
                 put("retryPrompt", message.retryPrompt)
+                put("stepsJson", message.stepsJson)
+                put("followUpOptionsJson", message.followUpOptionsJson)
             }
             db.insertWithOnConflict("chat_history", null, values, SQLiteDatabase.CONFLICT_REPLACE)
             chatTrigger.value = System.currentTimeMillis()

@@ -15,6 +15,9 @@ import com.example.device.DeviceActionManager
 import com.example.device.ScreenRecorderManager
 import com.example.device.TextToSpeechManager
 import com.example.service.AutonomousBackgroundService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class AutonomousApp : Application() {
 
@@ -50,6 +53,11 @@ class AutonomousApp : Application() {
         super.onCreate()
         instance = this
         createNotificationChannels()
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            try {
+                coreEngine.rescheduleAllEnabledTasks()
+            } catch (_: Exception) {}
+        }
     }
 
     private fun createNotificationChannels() {

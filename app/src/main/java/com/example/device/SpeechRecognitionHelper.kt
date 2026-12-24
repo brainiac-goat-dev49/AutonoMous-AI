@@ -40,8 +40,15 @@ class SpeechRecognitionHelper(
     private val _partialText = MutableStateFlow("")
     val partialText: StateFlow<String> = _partialText.asStateFlow()
 
-    var wakeWords = listOf("hey autonomous", "autonomous", "jarvis", "computer", "ai", "ella", "hey ella", "assistant")
+    var wakeWords = listOf("hey autonomous", "autonomous", "jarvis", "computer", "ella", "hey ella", "assistant")
     var isContinuousMode = false
+    /**
+     * When true (used by the always-on background wake service), continuous recognition
+     * ONLY reacts when an actual wake word is spoken and never forwards unrelated speech
+     * as commands.
+     */
+    var wakeWordOnly = false
+    var onWakeCommand: ((wakeWord: String, trailingCommand: String) -> Unit)? = null
 
     // Distinguish explicit pause vs temporary pause for call/other app/TTS
     private var isPausedExternally = false
@@ -56,6 +63,7 @@ class SpeechRecognitionHelper(
 
     // Restart backoff to prevent rapid ping loops
     private var consecutiveErrors = 0
+    private var lastStartAttemptMs = 0L
     private var pendingRestartRunnable: Runnable? = null
     private var pendingResumeCheckRunnable: Runnable? = null
 
@@ -152,9 +160,29 @@ class SpeechRecognitionHelper(
         pendingResumeCheckRunnable = null
     }
 
+    private fun findMatchingWakeWord(lowerText: String): String? {
+        val sorted = wakeWords
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.length >= 3 }
+            .sortedByDescending { it.length }
+        for (word in sorted) {
+            val pattern = Regex("(?<!\\p{L})${Regex.escape(word)}(?!\\p{L})")
+            if (pattern.containsMatchIn(lowerText)) {
+                return word
+            }
+        }
+        return null
+    }
+
     private fun scheduleRestart(delayMs: Long) {
         if (!isContinuousMode || isPausedExternally || isPausedForOtherApp || isDestroyed) return
         cancelScheduledRestarts()
+        val minGapFromLastStart = if (isContinuousMode) 1100L else 300L
+        val elapsedSinceStart = System.currentTimeMillis() - lastStartAttemptMs
+        val gapDelay = (minGapFromLastStart - elapsedSinceStart).coerceAtLeast(0L)
+        val cooldownDelay = MicSessionCoordinator.remainingCooldownMs(550L)
+        val effectiveDelay = maxOf(delayMs, gapDelay, cooldownDelay)
+
         val runnable = Runnable {
             pendingRestartRunnable = null
             if (isContinuousMode && !isPausedExternally && !isPausedForOtherApp && !isDestroyed) {
@@ -168,7 +196,7 @@ class SpeechRecognitionHelper(
             }
         }
         pendingRestartRunnable = runnable
-        mainHandler.postDelayed(runnable, delayMs)
+        mainHandler.postDelayed(runnable, effectiveDelay)
     }
 
     private fun scheduleResumeCheck(delayMs: Long) {
@@ -235,8 +263,8 @@ class SpeechRecognitionHelper(
             }
         }
 
-        // Fast safety restore so system audio is never left muted
-        mainHandler.postDelayed(restoreBeepRunnable, 650L)
+        // Safety restore so system audio is never left muted
+        mainHandler.postDelayed(restoreBeepRunnable, 1100L)
     }
 
     private fun unmuteRecognitionBeep() {
@@ -268,7 +296,7 @@ class SpeechRecognitionHelper(
             hasTriggeredHotwordInSession = false
             consecutiveErrors = 0
             // Unmute shortly after recognizer settles so chime is swallowed
-            mainHandler.postDelayed(restoreBeepRunnable, 180L)
+            mainHandler.postDelayed(restoreBeepRunnable, 220L)
         }
 
         override fun onBeginningOfSpeech() {
@@ -313,7 +341,7 @@ class SpeechRecognitionHelper(
                 return
             }
 
-            // Continuous mode error handling: fast calm recovery so the live mic never stays dead
+            // Continuous mode error handling: calm recovery so we don't thrash/ping the mic
             when (error) {
                 SpeechRecognizer.ERROR_AUDIO,
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
@@ -322,25 +350,25 @@ class SpeechRecognitionHelper(
                     destroyRecognizerInstance()
                     if (!isPausedExternally && !isDestroyed) {
                         isPausedForOtherApp = false
-                        val backoff = (1200L * consecutiveErrors).coerceAtMost(5000L)
+                        val backoff = (1600L * consecutiveErrors).coerceAtMost(6000L)
                         scheduleRestart(backoff)
                     }
                 }
                 SpeechRecognizer.ERROR_NO_MATCH,
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                    // Normal silence cycle — re-arm silently and promptly
+                    // Normal silence cycle — re-arm silently without rapid ping thrashing
                     consecutiveErrors = 0
-                    scheduleRestart(350L)
+                    scheduleRestart(900L)
                 }
                 SpeechRecognizer.ERROR_NETWORK,
                 SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
                     consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
-                    val backoff = (1500L * consecutiveErrors).coerceAtMost(6000L)
+                    val backoff = (2000L * consecutiveErrors).coerceAtMost(8000L)
                     scheduleRestart(backoff)
                 }
                 else -> {
                     consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(4)
-                    val backoff = (1200L * consecutiveErrors).coerceAtMost(4500L)
+                    val backoff = (1500L * consecutiveErrors).coerceAtMost(5000L)
                     scheduleRestart(backoff)
                 }
             }
@@ -370,8 +398,35 @@ class SpeechRecognitionHelper(
                     if (!isContinuousMode) {
                         // Single-shot dictation: deliver raw transcribed text
                         onCommandReceived(recognizedText)
+                    } else if (wakeWordOnly) {
+                        // Strict wake-word isolation: NEVER forward ordinary speech!
+                        val matchedWakeWord = findMatchingWakeWord(lower)
+                        if (matchedWakeWord != null) {
+                            val pattern = Regex("(?<!\\p{L})${Regex.escape(matchedWakeWord)}(?!\\p{L})", RegexOption.IGNORE_CASE)
+                            val match = pattern.find(recognizedText)
+                            val commandAfterWakeWord = if (match != null) {
+                                recognizedText.substring(match.range.last + 1)
+                                    .trimStart(',', '.', ' ', ':', ';', '-', '!')
+                                    .trim()
+                            } else {
+                                ""
+                            }
+
+                            if (!hasTriggeredHotwordInSession && (now - lastHotwordTriggerTime) > 3500L) {
+                                hasTriggeredHotwordInSession = true
+                                lastHotwordTriggerTime = now
+                                val callback = onWakeCommand
+                                if (callback != null) {
+                                    callback(matchedWakeWord, commandAfterWakeWord)
+                                } else {
+                                    onHotwordDetected(matchedWakeWord)
+                                }
+                            }
+                        } else {
+                            Log.d(tag, "Wake-only mode ignored non-wake speech.")
+                        }
                     } else {
-                        val matchedWakeWord = wakeWords.firstOrNull { it.isNotBlank() && lower.contains(it) }
+                        val matchedWakeWord = findMatchingWakeWord(lower)
                         if (matchedWakeWord != null) {
                             if (!hasTriggeredHotwordInSession && (now - lastHotwordTriggerTime) > 3500L) {
                                 hasTriggeredHotwordInSession = true
@@ -390,7 +445,7 @@ class SpeechRecognitionHelper(
             }
 
             if (isContinuousMode) {
-                scheduleRestart(350L)
+                scheduleRestart(900L)
             } else {
                 onSessionFinished?.invoke()
             }
@@ -408,10 +463,16 @@ class SpeechRecognitionHelper(
             if (isContinuousMode && !hasTriggeredHotwordInSession) {
                 val now = System.currentTimeMillis()
                 val lower = partial.lowercase(Locale.ROOT)
-                val matchedWakeWord = wakeWords.firstOrNull {
-                    it.length >= 3 && lower.contains(it)
-                }
+                val matchedWakeWord = findMatchingWakeWord(lower)
                 if (matchedWakeWord != null && (now - lastHotwordTriggerTime) > 3500L) {
+                    // In wake-word-only mode, if the user already started saying extra words after the wake word,
+                    // wait briefly for final result so we can forward the full trailing command cleanly.
+                    val pattern = Regex("(?<!\\p{L})${Regex.escape(matchedWakeWord)}(?!\\p{L})")
+                    val match = pattern.find(lower)
+                    val trailing = if (match != null) lower.substring(match.range.last + 1).trim() else ""
+                    if (wakeWordOnly && onWakeCommand != null && trailing.isNotBlank()) {
+                        return
+                    }
                     hasTriggeredHotwordInSession = true
                     lastHotwordTriggerTime = now
                     onHotwordDetected(matchedWakeWord)
@@ -430,7 +491,7 @@ class SpeechRecognitionHelper(
         isPausedExternally = true
         cancelScheduledRestarts()
         mainHandler.post {
-            stopRecognizerNow()
+            destroyRecognizerInstance()
         }
     }
 
@@ -444,7 +505,7 @@ class SpeechRecognitionHelper(
             scheduleResumeCheck(2500L)
             return
         }
-        scheduleRestart(350L)
+        scheduleRestart(650L)
     }
 
     fun pauseForOtherApp() {
@@ -479,12 +540,22 @@ class SpeechRecognitionHelper(
                 return@post
             }
             if (!isRecognizerActive && !isStartPending) {
-                startListeningInternal()
+                val cooldown = MicSessionCoordinator.remainingCooldownMs(550L)
+                if (cooldown > 0L) {
+                    if (continuous) {
+                        scheduleRestart(cooldown)
+                    } else {
+                        mainHandler.postDelayed({ startListeningInternal() }, cooldown)
+                    }
+                } else {
+                    startListeningInternal()
+                }
             }
         }
     }
 
     private fun stopRecognizerNow() {
+        val hadActive = isStartPending || isRecognizerActive || speechRecognizer != null
         isStartPending = false
         isRecognizerActive = false
         unmuteRecognitionBeep()
@@ -496,9 +567,13 @@ class SpeechRecognitionHelper(
         } catch (e: Exception) {
             Log.w(tag, "Error cancelling speech recognizer: ${e.message}")
         }
+        if (hadActive) {
+            MicSessionCoordinator.markMicReleased()
+        }
     }
 
     private fun destroyRecognizerInstance() {
+        val hadActive = isStartPending || isRecognizerActive || speechRecognizer != null
         isStartPending = false
         isRecognizerActive = false
         unmuteRecognitionBeep()
@@ -508,11 +583,27 @@ class SpeechRecognitionHelper(
         } catch (_: Exception) {
         }
         speechRecognizer = null
+        _isListening.value = false
+        _rmsDb.value = 0f
+        _partialText.value = ""
+        if (hadActive) {
+            MicSessionCoordinator.markMicReleased()
+        }
     }
 
     private fun startListeningInternal() {
         if (isPausedExternally || isPausedForOtherApp || isDestroyed) return
         if (isRecognizerActive || isStartPending) return
+
+        val cooldown = MicSessionCoordinator.remainingCooldownMs(550L)
+        if (cooldown > 0L) {
+            if (isContinuousMode) {
+                scheduleRestart(cooldown)
+            } else {
+                mainHandler.postDelayed({ startListeningInternal() }, cooldown)
+            }
+            return
+        }
 
         val hasPermission = ContextCompat.checkSelfPermission(
             context,
@@ -577,6 +668,7 @@ class SpeechRecognitionHelper(
 
             isStartPending = true
             hasTriggeredHotwordInSession = false
+            lastStartAttemptMs = System.currentTimeMillis()
             speechRecognizer?.startListening(intent)
             _isListening.value = true
         } catch (e: Exception) {

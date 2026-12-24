@@ -9,6 +9,7 @@ import android.os.Build
 import android.util.Log
 import com.example.data.AutonomousLog
 import com.example.data.AutonomousRepository
+import com.example.data.AutonomousStep
 import com.example.data.ChatSession
 import com.example.data.DetectedButtonAction
 import com.example.data.HudChatMessage
@@ -28,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
@@ -233,6 +235,7 @@ class AutonomousCoreEngine(
         deviceActionManager.vibrate(50)
 
         val confirmMsg = HudChatMessage(
+            sessionId = _currentSessionId.value,
             isUser = true,
             text = "Selected button: ${button.label}",
             timestamp = System.currentTimeMillis()
@@ -288,29 +291,93 @@ class AutonomousCoreEngine(
         cancelRequested = false
         _isExecuting.value = true
         _isAutonomousLoopRunning.value = true
-        _currentStatusMessage.value = "Understanding your request & planning actions..."
+        _currentStatusMessage.value = "Reading device context..."
 
         // Ensure HUD window drops focus so underlying apps retain keyboard and input focus
         AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
 
+        val liveMessageId = UUID.randomUUID().toString()
+        val liveSteps = mutableListOf<AutonomousStep>()
         val executedActionsLog = mutableListOf<String>()
         val accumulatedThoughts = mutableListOf<String>()
+        val commentaryLines = mutableListOf<String>()
         var finalAiResult: AutonomousAIResult? = null
         var currentBitmap = bitmap
         var lastDetectedButtons = emptyList<DetectedButtonAction>()
 
-        // Full multi-step autonomous loop: runs until goal completes, max steps hit, or user cancels
+        suspend fun publishLiveMessage(
+            text: String,
+            isStreaming: Boolean = true,
+            isError: Boolean = false,
+            followUpOptions: List<String> = emptyList(),
+            detectedButtons: List<DetectedButtonAction> = emptyList(),
+            isAwaitingConfirmation: Boolean = false,
+            searchSources: List<String> = emptyList(),
+            thought: String? = null,
+            retryPrompt: String? = null
+        ) {
+            val compactSoFar = executedActionsLog.map { raw ->
+                val singleLine = raw.replace(Regex("[\\r\\n]+"), " ").replace(Regex("\\s+"), " ").trim()
+                if (singleLine.length > 56) singleLine.take(53) + "..." else singleLine
+            }
+            val msg = HudChatMessage(
+                id = liveMessageId,
+                sessionId = activeSessionId,
+                isUser = false,
+                text = text,
+                timestamp = System.currentTimeMillis(),
+                actionsExecuted = compactSoFar,
+                searchSources = searchSources,
+                thought = thought,
+                detectedButtons = detectedButtons,
+                isAwaitingConfirmation = isAwaitingConfirmation,
+                isError = isError,
+                retryPrompt = retryPrompt,
+                steps = liveSteps.toList(),
+                followUpOptions = followUpOptions,
+                isStreaming = isStreaming
+            )
+            // Update StateFlow immediately for instant UI feedback and persist in SQLite
+            val currentList = _chatMessages.value
+            val idx = currentList.indexOfFirst { it.id == liveMessageId }
+            _chatMessages.value = if (idx >= 0) {
+                currentList.toMutableList().also { it[idx] = msg }
+            } else {
+                currentList + msg
+            }
+            repository.insertChatMessage(msg)
+        }
+
+        fun upsertStep(step: AutonomousStep) {
+            val idx = liveSteps.indexOfFirst { it.id == step.id }
+            if (idx >= 0) {
+                liveSteps[idx] = step
+            } else {
+                liveSteps.add(step)
+            }
+        }
+
+        // Immediately insert the live streaming assistant card (no generic "Formulating plan" filler)
+        publishLiveMessage(text = "", isStreaming = true)
+
         val maxSafetyIterations = 40
         var iteration = 0
 
         while (iteration < maxSafetyIterations && !cancelRequested) {
             iteration++
             _currentStepNumber.value = iteration
-            _currentStatusMessage.value = if (iteration == 1) {
-                "Analyzing device context & formulating plan..."
-            } else {
-                "Executing next step ($iteration)..."
-            }
+
+            val observeStep = AutonomousStep(
+                phase = AutonomousStep.PHASE_OBSERVE,
+                title = if (iteration == 1) "Checking screen & device state" else "Observing updated screen (step $iteration)",
+                status = AutonomousStep.STATUS_RUNNING
+            )
+            upsertStep(observeStep)
+            _currentStatusMessage.value = observeStep.title
+            publishLiveMessage(
+                text = commentaryLines.joinToString("\n\n"),
+                isStreaming = true
+            )
 
             // Silent screenshot capture for visual perception
             if (currentBitmap == null && deviceActionManager.isAccessibilityEnabled()) {
@@ -332,6 +399,32 @@ class AutonomousCoreEngine(
             if (detectedButtons.isNotEmpty()) {
                 lastDetectedButtons = detectedButtons
             }
+
+            val activePkgShort = AutonomousAccessibilityService.currentActivePackage.value
+                .substringAfterLast('.')
+                .replaceFirstChar { it.uppercase() }
+                .ifBlank { "Device" }
+            val netLabel = if (telemetry.isNetworkConnected) telemetry.networkType else "Offline"
+            upsertStep(
+                observeStep.copy(
+                    title = if (telemetry.isNetworkConnected) {
+                        "Observed $activePkgShort • ${telemetry.batteryPercent}% • $netLabel"
+                    } else {
+                        "Offline mode • ${telemetry.batteryPercent}% battery"
+                    },
+                    detail = buildString {
+                        append("Screen: $activePkgShort\n")
+                        append("Network: $netLabel\n")
+                        append("Call State: ${deviceActionManager.getCurrentCallModeName()}\n")
+                        append("Battery: ${telemetry.batteryPercent}% | Volume: ${deviceActionManager.getVolume()}%")
+                    },
+                    status = AutonomousStep.STATUS_DONE
+                )
+            )
+            publishLiveMessage(
+                text = commentaryLines.joinToString("\n\n"),
+                isStreaming = true
+            )
 
             val buttonsContext = if (detectedButtons.isNotEmpty()) {
                 "Interactive Screen Buttons Detected: ${detectedButtons.map { "[${it.label}]" }.joinToString(", ")}"
@@ -384,7 +477,7 @@ class AutonomousCoreEngine(
                 LAST PLAN/THOUGHT: $lastPlan
                 COMPLETED ACTIONS SO FAR:
                 $history
-                Inspect the UPDATED screen & call state above and execute ONLY the next pending step(s). Keep isGoalCompleted=false until ALL parts of the original goal are actually done.
+                Inspect the UPDATED screen & call state above and execute ONLY the next pending step(s). Keep isGoalCompleted=false until ALL parts of the original goal are actually done. If you need user approval or clarification, use ASK_USER.
                 """.trimIndent()
             }
 
@@ -403,23 +496,114 @@ class AutonomousCoreEngine(
             )
             finalAiResult = aiResult
 
+            if (aiResult.thought.isNotBlank()) {
+                _liveThinkingStream.value = aiResult.thought
+                accumulatedThoughts.add(aiResult.thought)
+            }
+
+            val stepPhase = when {
+                aiResult.isOffline -> AutonomousStep.PHASE_OFFLINE
+                aiResult.needsUserInput -> AutonomousStep.PHASE_ASK
+                aiResult.isError -> AutonomousStep.PHASE_THINK
+                else -> AutonomousStep.PHASE_THINK
+            }
+            val aiTitle = aiResult.stepTitle.ifBlank {
+                aiResult.thought.substringBefore(".").trim().take(54).ifBlank { "AI response ready" }
+            }
+            upsertStep(
+                AutonomousStep(
+                    phase = stepPhase,
+                    title = aiTitle,
+                    detail = aiResult.thought,
+                    status = if (aiResult.isError) AutonomousStep.STATUS_FAILED else AutonomousStep.STATUS_DONE
+                )
+            )
+
+            // Stream the AI's own progress text continuously across iterations (never overwrite with generic filler)
+            val cleanedStepText = aiResult.text.trim()
+            if (cleanedStepText.isNotBlank() &&
+                !isGenericFillerText(cleanedStepText) &&
+                cleanedStepText != commentaryLines.lastOrNull()
+            ) {
+                commentaryLines.add(cleanedStepText)
+            }
+            _currentStatusMessage.value = aiTitle
+            publishLiveMessage(
+                text = commentaryLines.joinToString("\n\n"),
+                isStreaming = !aiResult.isGoalCompleted && aiResult.actionsToExecute.isNotEmpty(),
+                isError = aiResult.isError,
+                followUpOptions = aiResult.followUpOptions,
+                searchSources = aiResult.searchSources,
+                thought = accumulatedThoughts.joinToString("\n\n").ifBlank { null },
+                retryPrompt = if (aiResult.isError) prompt else null
+            )
+
             // In Manual confirmation mode, pause loop if modal popup detected so user can confirm
             if (preferencesManager.isConfirmationManual && detectedButtons.any { it.isModalAction } && iteration > 1) {
+                upsertStep(
+                    AutonomousStep(
+                        phase = AutonomousStep.PHASE_ASK,
+                        title = "Awaiting your confirmation on screen dialog",
+                        detail = "Detected buttons: ${detectedButtons.joinToString { it.label }}",
+                        status = AutonomousStep.STATUS_WAITING
+                    )
+                )
                 _currentStatusMessage.value = "Awaiting your confirmation on modal dialog..."
                 break
             }
 
-            if (aiResult.thought.isNotBlank()) {
-                _liveThinkingStream.value = aiResult.thought
-                accumulatedThoughts.add(aiResult.thought)
-                _currentStatusMessage.value = aiResult.thought.take(90)
-            }
-
-            // Execute Actions with natural, user-friendly labels
+            // Execute Actions with live per-action step accordions!
             if (preferencesManager.isAutoActionsEnabled && aiResult.actionsToExecute.isNotEmpty()) {
                 for (action in aiResult.actionsToExecute) {
                     if (cancelRequested) break
                     val actType = action.type.uppercase().trim()
+                    if (actType == "ASK_USER") {
+                        val q = (action.params["question"] as? String)?.trim().orEmpty()
+                        upsertStep(
+                            AutonomousStep(
+                                phase = AutonomousStep.PHASE_ASK,
+                                title = "Paused — waiting for your reply",
+                                detail = q,
+                                status = AutonomousStep.STATUS_WAITING
+                            )
+                        )
+                        publishLiveMessage(
+                            text = commentaryLines.joinToString("\n\n"),
+                            isStreaming = false,
+                            followUpOptions = aiResult.followUpOptions,
+                            thought = accumulatedThoughts.joinToString("\n\n").ifBlank { null }
+                        )
+                        break
+                    }
+                    if (actType == "OBSERVE_SCREEN") {
+                        val obs = AutonomousStep(
+                            phase = AutonomousStep.PHASE_OBSERVE,
+                            title = "Capturing fresh screen snapshot",
+                            status = AutonomousStep.STATUS_RUNNING
+                        )
+                        upsertStep(obs)
+                        publishLiveMessage(text = commentaryLines.joinToString("\n\n"), isStreaming = true)
+                        currentBitmap = AutonomousAccessibilityService.getInstance()?.captureScreenBitmap()
+                        upsertStep(obs.copy(title = "Fresh screen captured", status = AutonomousStep.STATUS_DONE))
+                        executedActionsLog.add("Observed screen")
+                        publishLiveMessage(text = commentaryLines.joinToString("\n\n"), isStreaming = true)
+                        continue
+                    }
+
+                    val isWaitAction = actType in setOf("WAIT", "DELAY", "SLEEP", "WAIT_FOR_CALL_END", "WAIT_CALL_END", "WAIT_FOR_APP", "WAIT_FOR_TEXT")
+                    val actionStartCount = executedActionsLog.size
+                    val liveActionStep = AutonomousStep(
+                        phase = if (isWaitAction) AutonomousStep.PHASE_WAIT else if (aiResult.isOffline) AutonomousStep.PHASE_OFFLINE else AutonomousStep.PHASE_ACT,
+                        title = actionTypeLabel(actType, action.params),
+                        status = if (isWaitAction) AutonomousStep.STATUS_WAITING else AutonomousStep.STATUS_RUNNING
+                    )
+                    upsertStep(liveActionStep)
+                    _currentStatusMessage.value = liveActionStep.title
+                    publishLiveMessage(
+                        text = commentaryLines.joinToString("\n\n"),
+                        isStreaming = true,
+                        thought = accumulatedThoughts.joinToString("\n\n").ifBlank { null }
+                    )
                     when (actType) {
                         "WAIT", "DELAY", "SLEEP" -> {
                             val seconds = ((action.params["seconds"] as? Number)?.toInt() ?: 2).coerceIn(1, 120)
@@ -538,34 +722,42 @@ class AutonomousCoreEngine(
                             executedActionsLog.add("Set volume to $pct%")
                         }
                         "WEB_SEARCH", "GOOGLE_SEARCH", "SEARCH_WEB", "SEARCH_GOOGLE", "SEARCH" -> {
-                            val q = action.params["query"] as? String ?: prompt
-                            val res = deviceActionManager.performWebSearch(q)
-                            executedActionsLog.add("Google Search: $q")
-                            delay(600)
+                            val q = (action.params["query"] as? String ?: "").trim()
+                            if (q.isNotBlank() && !q.contains("\n") && q.length <= 120) {
+                                deviceActionManager.performWebSearch(q)
+                                executedActionsLog.add("Google Search: ${q.take(40)}")
+                                delay(600)
+                            }
                         }
                         "OPEN_URL", "BROWSER", "URL" -> {
                             val url = action.params["url"] as? String ?: action.params["query"] as? String ?: "https://www.google.com"
-                            val res = deviceActionManager.openUrl(url)
-                            executedActionsLog.add("Opened $url")
+                            deviceActionManager.openUrl(url)
+                            executedActionsLog.add("Opened ${url.take(42)}")
                             delay(600)
                         }
                         "YOUTUBE_SEARCH", "PLAY_YOUTUBE", "YOUTUBE" -> {
-                            val q = action.params["query"] as? String ?: prompt
-                            val res = deviceActionManager.searchYouTube(q)
-                            executedActionsLog.add("YouTube: $q")
-                            delay(600)
+                            val q = (action.params["query"] as? String ?: "").trim()
+                            if (q.isNotBlank() && !q.contains("\n") && q.length <= 120) {
+                                deviceActionManager.searchYouTube(q)
+                                executedActionsLog.add("YouTube: ${q.take(40)}")
+                                delay(600)
+                            }
                         }
                         "MAPS_SEARCH", "SEARCH_MAPS", "MAPS", "DIRECTIONS" -> {
-                            val q = action.params["query"] as? String ?: prompt
-                            val res = deviceActionManager.searchMaps(q)
-                            executedActionsLog.add("Maps: $q")
-                            delay(600)
+                            val q = (action.params["query"] as? String ?: "").trim()
+                            if (q.isNotBlank() && !q.contains("\n") && q.length <= 120) {
+                                deviceActionManager.searchMaps(q)
+                                executedActionsLog.add("Maps: ${q.take(40)}")
+                                delay(600)
+                            }
                         }
                         "PLAY_STORE_SEARCH", "SEARCH_PLAY_STORE", "PLAYSTORE" -> {
-                            val q = action.params["query"] as? String ?: prompt
-                            val res = deviceActionManager.searchPlayStore(q)
-                            executedActionsLog.add("Play Store: $q")
-                            delay(600)
+                            val q = (action.params["query"] as? String ?: "").trim()
+                            if (q.isNotBlank() && !q.contains("\n") && q.length <= 100) {
+                                deviceActionManager.searchPlayStore(q)
+                                executedActionsLog.add("Play Store: ${q.take(40)}")
+                                delay(600)
+                            }
                         }
                         "SEND_SMS", "SMS", "TEXT_MESSAGE" -> {
                             val phone = action.params["phone"] as? String ?: action.params["number"] as? String ?: ""
@@ -849,19 +1041,36 @@ class AutonomousCoreEngine(
                             executedActionsLog.add("Scheduled '$title' in $delayMin min")
                         }
                     }
+                    val actionOutcome = if (executedActionsLog.size > actionStartCount) {
+                        executedActionsLog.last()
+                    } else {
+                        "Completed"
+                    }
+                    upsertStep(
+                        liveActionStep.copy(
+                            title = actionOutcome.replace(Regex("[\\r\\n]+"), " ").trim().take(54),
+                            detail = if (actionOutcome.length > 54) actionOutcome else "",
+                            status = if (cancelRequested) AutonomousStep.STATUS_FAILED else AutonomousStep.STATUS_DONE
+                        )
+                    )
+                    publishLiveMessage(
+                        text = commentaryLines.joinToString("\n\n"),
+                        isStreaming = true,
+                        thought = accumulatedThoughts.joinToString("\n\n").ifBlank { null }
+                    )
                 }
             }
 
             // Invalidate single-turn bitmap for next step iteration
             currentBitmap = null
 
-            // Free will check: stop if cancelled, or if the AI has completed its goal / needs no more actions
+            // Free will check: stop if cancelled, asked user, or if the AI completed its goal / needs no more actions
             if (cancelRequested) {
                 Log.i(tag, "Autonomous execution cancelled by user at iteration $iteration")
                 break
             }
-            if (aiResult.isGoalCompleted || aiResult.actionsToExecute.isEmpty()) {
-                Log.i(tag, "Autonomous goal completed at iteration $iteration")
+            if (aiResult.needsUserInput || aiResult.isGoalCompleted || aiResult.actionsToExecute.isEmpty()) {
+                Log.i(tag, "Autonomous goal finished/paused at iteration $iteration (needsUserInput=${aiResult.needsUserInput})")
                 break
             }
 
@@ -876,7 +1085,32 @@ class AutonomousCoreEngine(
                 isGoalCompleted = true
             )
         } else {
-            finalAiResult ?: AutonomousAIResult("Directive completed.")
+            val base = finalAiResult ?: AutonomousAIResult("")
+            val meaningfulBaseText = base.text.trim().takeUnless { isGenericFillerText(it) }.orEmpty()
+            val accumulatedText = commentaryLines
+                .filterNot { isGenericFillerText(it) }
+                .joinToString("\n\n")
+                .trim()
+            val combinedText = when {
+                accumulatedText.isNotBlank() -> accumulatedText
+                meaningfulBaseText.isNotBlank() -> meaningfulBaseText
+                executedActionsLog.isNotEmpty() -> {
+                    val distinctActions = executedActionsLog.distinct().take(6)
+                    if (distinctActions.size == 1) {
+                        distinctActions.first().let { if (it.endsWith(".")) it else "$it." }
+                    } else {
+                        "Completed ${distinctActions.size} steps: ${distinctActions.joinToString("; ")}."
+                    }
+                }
+                accumulatedThoughts.isNotEmpty() -> accumulatedThoughts.last().trim()
+                else -> "Ready — no screen changes were needed."
+            }
+            base.copy(text = combinedText)
+        }
+
+        val compactActionsLog = executedActionsLog.map { raw ->
+            val singleLine = raw.replace(Regex("[\\r\\n]+"), " ").replace(Regex("\\s+"), " ").trim()
+            if (singleLine.length > 56) singleLine.take(53) + "..." else singleLine
         }
 
         // Save execution log into Room Database
@@ -884,19 +1118,25 @@ class AutonomousCoreEngine(
             source = source,
             prompt = prompt,
             aiResponse = result.text,
-            actionsExecuted = executedActionsLog.joinToString(" • "),
-            status = AutonomousLog.STATUS_SUCCESS
+            actionsExecuted = compactActionsLog.joinToString(" • "),
+            status = if (result.isError) AutonomousLog.STATUS_FAILED else AutonomousLog.STATUS_SUCCESS
         )
         repository.insertLog(logEntry)
 
-        // Text To Speech & Voice Alerts
+        // Text To Speech & Voice Alerts (strip markdown formatting so voice sounds natural)
         if (speakOutput && preferencesManager.isTtsEnabled) {
             val modalButtons = lastDetectedButtons.filter { it.isModalAction }
-            val spokenMessage = if (modalButtons.isNotEmpty() && !result.isGoalCompleted) {
-                "${result.text}. Detected options on screen: ${modalButtons.take(3).joinToString(" or ") { it.label }}. You can tap them in chat or I will continue."
+            val rawSpoken = if (modalButtons.isNotEmpty() && !result.isGoalCompleted && result.needsUserInput) {
+                "${result.text}. Detected options on screen: ${modalButtons.take(3).joinToString(" or ") { it.label }}."
             } else {
                 result.text
             }
+            val spokenMessage = rawSpoken
+                .replace(Regex("```[\\s\\S]*?```"), " code block ")
+                .replace(Regex("[#*_`~]+"), "")
+                .replace(Regex("\\$\\$?"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
 
             ttsManager.speak(
                 text = spokenMessage,
@@ -907,21 +1147,28 @@ class AutonomousCoreEngine(
 
         _lastResult.value = result
 
-        // Record AI response into HUD chat history (current session)
-        val aiMsg = HudChatMessage(
-            sessionId = activeSessionId,
-            isUser = false,
+        // Action buttons appear ONLY when the AI actually needs the user's on-screen follow-up!
+        val relevantButtons = if (
+            (result.needsUserInput || (preferencesManager.isConfirmationManual && !result.isGoalCompleted)) &&
+            lastDetectedButtons.any { it.isModalAction }
+        ) {
+            lastDetectedButtons
+        } else {
+            emptyList()
+        }
+
+        // Finalize the SAME live streaming chat message in place with all step accordions preserved
+        publishLiveMessage(
             text = result.text,
-            timestamp = System.currentTimeMillis(),
-            actionsExecuted = executedActionsLog,
-            searchSources = result.searchSources,
-            thought = result.thought,
-            detectedButtons = lastDetectedButtons,
-            isAwaitingConfirmation = lastDetectedButtons.any { it.isModalAction } && !result.isGoalCompleted,
+            isStreaming = false,
             isError = result.isError,
+            followUpOptions = result.followUpOptions,
+            detectedButtons = relevantButtons,
+            isAwaitingConfirmation = relevantButtons.isNotEmpty() || result.needsUserInput,
+            searchSources = result.searchSources,
+            thought = accumulatedThoughts.joinToString("\n\n").ifBlank { result.thought.ifBlank { null } },
             retryPrompt = if (result.isError) prompt else null
         )
-        repository.insertChatMessage(aiMsg)
         repository.upsertSession(
             ChatSession(
                 id = activeSessionId,
@@ -932,7 +1179,7 @@ class AutonomousCoreEngine(
         )
 
         _currentStatusMessage.value = if (executedActionsLog.isNotEmpty()) {
-            "Completed • ${executedActionsLog.size} actions performed"
+            "Completed • ${executedActionsLog.size} action(s) performed"
         } else {
             "Ready for your next instruction"
         }
@@ -942,38 +1189,112 @@ class AutonomousCoreEngine(
         return result
     }
 
+    private fun actionTypeLabel(actType: String, params: Map<String, Any>): String = when (actType) {
+        "WAIT", "DELAY", "SLEEP" -> "Waiting ${(params["seconds"] as? Number)?.toInt() ?: 2}s..."
+        "WAIT_FOR_CALL_END", "WAIT_CALL_END" -> "Waiting for call to end..."
+        "WAIT_FOR_APP" -> "Waiting for ${params["appName"] ?: "app"}..."
+        "WAIT_FOR_TEXT" -> "Waiting for \"${params["text"] ?: "text"}\"..."
+        "APP_LAUNCH", "OPEN_APP", "LAUNCH_APP", "START_APP" -> "Opening ${params["appName"] ?: "app"}..."
+        "CALL_CONTACT", "CALL", "DIAL", "PHONE_CALL" -> "Calling ${params["query"] ?: "contact"}..."
+        "SEND_WHATSAPP", "WHATSAPP_MESSAGE", "WHATSAPP" -> "Opening WhatsApp for ${params["contact"] ?: "contact"}..."
+        "SEND_SMS", "SMS", "TEXT_MESSAGE" -> "Preparing SMS..."
+        "FLASHLIGHT", "TORCH", "TOGGLE_FLASHLIGHT" -> if (params["state"] as? Boolean != false) "Turning flashlight on..." else "Turning flashlight off..."
+        "VOLUME", "SET_VOLUME", "ADJUST_VOLUME" -> "Setting volume to ${(params["percentage"] as? Number)?.toInt() ?: 70}%..."
+        "SET_ALARM", "ALARM" -> "Setting alarm..."
+        "SET_TIMER", "TIMER" -> "Setting timer..."
+        "LOCK_SCREEN", "LOCK" -> "Locking screen..."
+        "TAKE_SCREENSHOT", "SCREENSHOT" -> "Taking screenshot..."
+        "BTS_DIAGNOSTIC", "DIAGNOSTIC", "BATTERY_STATUS", "SYSTEM_STATUS" -> "Running device diagnostic..."
+        "ACCESSIBILITY_CLICK", "CLICK", "TAP" -> "Tapping \"${params["target"] ?: "control"}\"..."
+        "ACCESSIBILITY_TYPE", "TYPE", "INPUT_TEXT", "WRITE_TEXT" -> "Typing text..."
+        "TYPE_AND_SUBMIT", "TYPE_SUBMIT", "WRITE_AND_SEND", "SEARCH_IN_APP" -> "Typing & submitting..."
+        "ACCESSIBILITY_SCROLL", "SCROLL", "SWIPE" -> "Scrolling ${params["direction"] ?: "down"}..."
+        else -> actType.replace('_', ' ').lowercase().replaceFirstChar { it.uppercase() } + "..."
+    }
+
+    private fun isGenericFillerText(text: String): Boolean {
+        val norm = text.trim().lowercase().trimEnd('.', '!')
+        return norm.isBlank() || norm in setOf(
+            "done",
+            "working on it",
+            "working on it...",
+            "directive completed",
+            "directive executed successfully",
+            "task completed",
+            "completed",
+            "ok"
+        )
+    }
+
+    private fun computeNextRunTime(baseTimeMillis: Long, repeatInterval: String, now: Long = System.currentTimeMillis()): Long? {
+        val stepMillis = when (repeatInterval) {
+            ScheduledTask.REPEAT_HOURLY -> 3600_000L
+            ScheduledTask.REPEAT_DAILY -> 86400_000L
+            ScheduledTask.REPEAT_WEEKLY -> 7 * 86400_000L
+            else -> return null
+        }
+        var next = baseTimeMillis + stepMillis
+        while (next <= now + 5_000L) {
+            next += stepMillis
+        }
+        return next
+    }
+
+    suspend fun rescheduleAllEnabledTasks() {
+        val enabledTasks = repository.enabledTasks.first()
+        val now = System.currentTimeMillis()
+        for (task in enabledTasks) {
+            if (task.scheduledTimeMillis > now) {
+                scheduleExactAlarm(task)
+            } else {
+                val nextSlot = computeNextRunTime(task.scheduledTimeMillis, task.repeatInterval, now)
+                if (nextSlot != null) {
+                    val updated = task.copy(scheduledTimeMillis = nextSlot)
+                    repository.updateTask(updated)
+                    scheduleExactAlarm(updated)
+                }
+            }
+        }
+    }
+
     suspend fun runScheduledTask(taskId: Long): AutonomousAIResult {
         val task = repository.getTaskById(taskId)
         if (task == null || !task.isEnabled) {
             return AutonomousAIResult("Task not found or disabled")
         }
 
-        val result = executeDirective(
-            prompt = "Autonomous Scheduled Execution for '${task.title}': ${task.prompt}",
-            source = AutonomousLog.SOURCE_SCHEDULE,
-            speakOutput = task.actionType == ScheduledTask.ACTION_SPEAK_NOTIFY
-        )
-
-        val nextTime = when (task.repeatInterval) {
-            ScheduledTask.REPEAT_HOURLY -> System.currentTimeMillis() + 3600_000L
-            ScheduledTask.REPEAT_DAILY -> System.currentTimeMillis() + 86400_000L
-            ScheduledTask.REPEAT_WEEKLY -> System.currentTimeMillis() + (7 * 86400_000L)
-            else -> null
+        val isOnline = deviceActionManager.getTelemetry().isNetworkConnected
+        val result = if (!isOnline || task.actionType == ScheduledTask.ACTION_DEVICE_ACTION && geminiService.parseLocalFallbackActions(task.prompt).isNotEmpty()) {
+            // Execute directly (works offline and online, zero latency for scheduled device actions)
+            executeDirective(
+                prompt = task.prompt,
+                source = AutonomousLog.SOURCE_SCHEDULE,
+                speakOutput = task.actionType == ScheduledTask.ACTION_SPEAK_NOTIFY
+            )
+        } else {
+            executeDirective(
+                prompt = "Autonomous Scheduled Task '${task.title}': ${task.prompt}",
+                source = AutonomousLog.SOURCE_SCHEDULE,
+                speakOutput = task.actionType == ScheduledTask.ACTION_SPEAK_NOTIFY
+            )
         }
+
+        val now = System.currentTimeMillis()
+        val nextTime = computeNextRunTime(task.scheduledTimeMillis, task.repeatInterval, now)
 
         if (nextTime != null) {
             val updated = task.copy(
                 scheduledTimeMillis = nextTime,
-                lastRunAt = System.currentTimeMillis(),
-                lastRunLog = result.text.take(150)
+                lastRunAt = now,
+                lastRunLog = result.text.replace(Regex("\\s+"), " ").trim().take(150)
             )
             repository.updateTask(updated)
             scheduleExactAlarm(updated)
         } else {
             val updated = task.copy(
                 isEnabled = false,
-                lastRunAt = System.currentTimeMillis(),
-                lastRunLog = result.text.take(150)
+                lastRunAt = now,
+                lastRunLog = result.text.replace(Regex("\\s+"), " ").trim().take(150)
             )
             repository.updateTask(updated)
         }
@@ -994,20 +1315,59 @@ class AutonomousCoreEngine(
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val triggerAt = task.scheduledTimeMillis.coerceAtLeast(System.currentTimeMillis() + 2_000L)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (alarmManager.canScheduleExactAlarms()) {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerAt,
+                        pendingIntent
+                    )
+                    Log.d(tag, "Exact alarm scheduled for task ${task.id} at $triggerAt")
+                } else {
+                    // Graceful fallback so alarms ALWAYS trigger even without exact alarm permission!
+                    alarmManager.setAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerAt,
+                        pendingIntent
+                    )
+                    Log.w(tag, "Exact alarm permission denied; scheduled inexact idle-safe alarm for task ${task.id} at $triggerAt")
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 alarmManager.setExactAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
-                    task.scheduledTimeMillis,
+                    triggerAt,
                     pendingIntent
                 )
             } else {
                 alarmManager.setExact(
                     AlarmManager.RTC_WAKEUP,
-                    task.scheduledTimeMillis,
+                    triggerAt,
                     pendingIntent
                 )
             }
-            Log.d(tag, "Alarm scheduled for task ${task.id} at ${task.scheduledTimeMillis}")
+        } catch (se: SecurityException) {
+            try {
+                val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+                val intent = Intent(context, ScheduleAlarmReceiver::class.java).apply {
+                    putExtra(ScheduleAlarmReceiver.EXTRA_TASK_ID, task.id)
+                }
+                val pendingIntent = PendingIntent.getBroadcast(
+                    context,
+                    task.id.toInt(),
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    task.scheduledTimeMillis.coerceAtLeast(System.currentTimeMillis() + 2_000L),
+                    pendingIntent
+                )
+                Log.w(tag, "Fallback alarm set after SecurityException for task ${task.id}: ${se.message}")
+            } catch (inner: Exception) {
+                Log.e(tag, "Fallback alarm failed for task ${task.id}: ${inner.message}")
+            }
         } catch (e: Exception) {
             Log.e(tag, "Error setting alarm for task ${task.id}: ${e.message}")
         }

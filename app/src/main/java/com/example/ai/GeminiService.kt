@@ -29,7 +29,11 @@ data class AutonomousAIResult(
     val isGoalCompleted: Boolean = true,
     val searchSources: List<String> = emptyList(),
     val rawResponse: String = "",
-    val isError: Boolean = false
+    val isError: Boolean = false,
+    val stepTitle: String = "",
+    val followUpOptions: List<String> = emptyList(),
+    val needsUserInput: Boolean = false,
+    val isOffline: Boolean = false
 )
 
 data class AutonomousAction(
@@ -359,8 +363,22 @@ class GeminiService {
         attachmentBytes: ByteArray? = null,
         attachmentMimeType: String? = null
     ): AutonomousAIResult = withContext(Dispatchers.IO) {
+        // Offline-first handling: when disconnected, execute unambiguous local device actions directly
+        // instead of failing with a DNS error!
+        if (!isNetworkAvailable) {
+            val offlineResult = processOfflineNeuralEngine(prompt, deviceContext, bitmap)
+            if (offlineResult.actionsToExecute.isNotEmpty() || !offlineResult.isError) {
+                return@withContext offlineResult
+            }
+            return@withContext offlineResult
+        }
+
         val effectiveApiKey = if (customApiKey.isNotBlank()) customApiKey.trim() else BuildConfig.GEMINI_API_KEY.trim()
         if (effectiveApiKey.isBlank() || effectiveApiKey == "MY_GEMINI_API_KEY") {
+            val offlineActions = parseLocalFallbackActions(prompt)
+            if (offlineActions.isNotEmpty()) {
+                return@withContext processOfflineNeuralEngine(prompt, deviceContext, bitmap)
+            }
             val providerName = if (platform.equals("OPENAI", ignoreCase = true)) "OpenAI" else "Gemini"
             Log.e(tag, "No active API key configured.")
             return@withContext AutonomousAIResult(
@@ -368,7 +386,8 @@ class GeminiService {
                 thought = "Error: Missing $providerName API key.",
                 actionsToExecute = emptyList(),
                 isGoalCompleted = true,
-                isError = true
+                isError = true,
+                stepTitle = "API key required"
             )
         }
 
@@ -513,7 +532,11 @@ class GeminiService {
                     $deviceContext
                     
                     CRITICAL AUTONOMOUS EXECUTION RULES:
-                    1. Break complex multi-step requests into a sequential workflow. Execute the immediate step(s) you can do RIGHT NOW, and set "isGoalCompleted": false whenever MORE steps remain after the screen changes, an app opens, or a call finishes!
+                    0. QUESTION / INSPECTION vs ACTION (MOST IMPORTANT):
+                       - If the user asks a QUESTION, asks you to INSPECT/READ/DESCRIBE/ANALYZE the screen, identify buttons, explain something, translate, do math, or chat (e.g., "inspect my screen and tell me what you see", "what buttons are here?", "how does X work?", "solve this equation"), return "actions": [] and "isGoalCompleted": true! Do NOT open apps, do NOT search YouTube/Play Store/Web, do NOT change volume/settings, and do NOT take extra screenshots when the screenshot is already provided.
+                       - ONLY emit device actions when the user EXPLICITLY asks you to PERFORM a task/action on the device (open, launch, tap, click, type, search, call, message, set alarm/timer, turn on/off, scroll, lock, etc.).
+                       - NEVER put explanatory text or a response sentence inside any search query parameter (YOUTUBE_SEARCH, PLAY_STORE_SEARCH, WEB_SEARCH, MAPS_SEARCH).
+                    1. Break complex multi-step action requests into a sequential workflow. Execute the immediate step(s) you can do RIGHT NOW, and set "isGoalCompleted": false whenever MORE steps remain after the screen changes, an app opens, or a call finishes!
                     2. WAIT FOR EVENTS PROPERLY:
                        - If the user says "call X, after I'm done with the call, do Y": emit CALL_CONTACT for X, then WAIT_FOR_CALL_END, and set "isGoalCompleted": false so you continue with Y right after the call ends!
                        - After APP_LAUNCH, emit WAIT (seconds: 2) or WAIT_FOR_APP before clicking inside that app.
@@ -528,7 +551,12 @@ class GeminiService {
                     6. Check 'Music Playing' before pausing/resuming media, and check 'Call State' honestly.
                     7. Never pretend a step is done when it still needs another screen interaction — keep "isGoalCompleted": false until ALL parts of the user's request are actually completed.
                     8. When a screen button needs tapping and you see its exact coordinates @(x,y), prefer ACCESSIBILITY_CLICK with target (or TAP_COORDINATES with x and y if text is ambiguous).
-                    9. In your THOUGHT, track which steps are DONE, which step is NOW, and which steps are STILL PENDING.
+                    9. In your THOUGHT and `stepTitle`, describe what you are actually observing/doing right now (e.g., "Checking WhatsApp chat list", "Waiting for Sarah's call to end", "Opening alarm settings"). Never write generic filler like "Formulating plan".
+                    10. AUTONOMOUS CONTROL & ASKING THE USER:
+                        - Use `OBSERVE_SCREEN` when you want a fresh screenshot & screen tree after a transition without performing a click yet.
+                        - When an action is risky, ambiguous, missing information (e.g., which contact or message text), or requires user approval, emit `ASK_USER` with `question` and concise `options` (2–4 short replies), and set `isGoalCompleted: true`, `needsUserInput: true`.
+                        - Set `followUpOptions` ONLY when you genuinely need the user to choose or confirm a next step; otherwise leave `followUpOptions: []`.
+                    11. Always write real, natural commentary in your reply text before <<<ACTIONS explaining what you're doing or what you observed. When `isGoalCompleted: true`, write a helpful, specific summary of what you actually accomplished or saw (never output generic filler like "Directive executed successfully", "Directive completed", "Done.", or "Working on it...").
                     
                     CRITICAL ACTION FORMAT:
                     Wrap your JSON actions block between <<<ACTIONS and ACTIONS>>> tags:
@@ -537,8 +565,11 @@ class GeminiService {
                     
                     <<<ACTIONS
                     {
-                      "thought": "Step plan & observation",
+                      "stepTitle": "Short 3-6 word label for this step",
+                      "thought": "Step observation & reasoning",
                       "isGoalCompleted": false,
+                      "needsUserInput": false,
+                      "followUpOptions": [],
                       "actions": [
                         { "type": "CALL_CONTACT", "query": "Sarah" },
                         { "type": "WAIT_FOR_CALL_END", "timeoutMinutes": 30 }
@@ -547,6 +578,8 @@ class GeminiService {
                     ACTIONS>>>
                     
                     Supported Action Types:
+                    - OBSERVE_SCREEN — captures a fresh screenshot & accessibility tree before your next step
+                    - ASK_USER (question: string, options: string[]) — pauses execution and asks the user before proceeding
                     - APP_LAUNCH (appName: string)
                     - CALL_CONTACT (query: string) — places direct call if permitted, else dialer
                     - WAIT_FOR_CALL_END (timeoutMinutes: int?) — waits for call to connect and finish before next step
@@ -682,13 +715,23 @@ class GeminiService {
                     Current Device Context, Memory Bank & Screen State:
                     $deviceContext
                     
-                    When executing actions (including SAVE_MEMORY to remember user facts), emit them strictly in a JSON block wrapped inside <<<ACTIONS and ACTIONS>>>:
+                    IMPORTANT — QUESTION/INSPECTION vs ACTION:
+                    - If the user asks a question, wants you to inspect/read/describe the screen, identify buttons, explain, translate, do math, or chat, return "actions": [] and "isGoalCompleted": true. Do NOT open apps, search YouTube/Play Store/Web, change volume/settings, or take extra screenshots.
+                    - ONLY emit actions when the user explicitly requests performing a device task.
+                    - Never put response text or explanations inside search query parameters.
+                    
+                    When executing actions (including OBSERVE_SCREEN, WAIT, ASK_USER, SAVE_MEMORY), emit them strictly in a JSON block wrapped inside <<<ACTIONS and ACTIONS>>>.
+                    Only populate "followUpOptions" when you genuinely need the user to reply, choose, or confirm before acting; otherwise keep it [].
+                    Write a concise, specific "stepTitle" (never generic "Formulating plan"). Always write a real, specific reply for the user before <<<ACTIONS summarizing what you did or answered (never generic "Directive executed successfully" or "Done.").
                     THOUGHT: Your reasoning here
                     
                     <<<ACTIONS
                     {
+                      "stepTitle": "Short step label",
                       "thought": "Reasoning summary",
                       "isGoalCompleted": true,
+                      "needsUserInput": false,
+                      "followUpOptions": [],
                       "actions": [
                         { "type": "APP_LAUNCH", "appName": "YouTube" }
                       ]
@@ -779,94 +822,142 @@ class GeminiService {
         }
     }
 
+    private data class ParsedActionsPayload(
+        val isGoalCompleted: Boolean,
+        val thought: String,
+        val stepTitle: String = "",
+        val followUpOptions: List<String> = emptyList(),
+        val needsUserInput: Boolean = false
+    )
+
     private fun parseRawAiTextResponse(rawText: String, originalPrompt: String, rawPayload: String): AutonomousAIResult {
         val actions = mutableListOf<AutonomousAction>()
         var cleanText = rawText
         var extractedThought = ""
+        var stepTitle = ""
         var isGoalCompleted = true
+        var needsUserInput = false
+        val followUpOptions = mutableListOf<String>()
 
-        // 1. Extract thought block if present
-        if (rawText.contains("THOUGHT:")) {
-            extractedThought = rawText.substringAfter("THOUGHT:").substringBefore("\n\n").substringBefore("<<<ACTIONS").trim()
-            cleanText = cleanText.replace(Regex("THOUGHT:[\\s\\S]*?(\\n\\n|<<<ACTIONS)"), "").trim()
+        // 1. Extract THOUGHT line without swallowing subsequent prose or eating the <<<ACTIONS marker
+        val thoughtMatch = Regex("(?m)^THOUGHT:\\s*(.+?)(?=\\r?\\n|<<<ACTIONS|\$)").find(rawText)
+        if (thoughtMatch != null) {
+            extractedThought = thoughtMatch.groupValues[1].trim()
+            cleanText = cleanText
+                .replace(Regex("(?m)^THOUGHT:.*?(?=<<<ACTIONS|\\r?\\n|\$)(?:\\r?\\n)?"), "")
+                .trim()
         }
 
         // 2. Extract structured <<<ACTIONS ... ACTIONS>>>
-        if (rawText.contains("<<<ACTIONS") && rawText.contains("ACTIONS>>>")) {
-            val actionsJsonStr = rawText.substringAfter("<<<ACTIONS")
-                .substringBefore("ACTIONS>>>")
-                .trim()
-            cleanText = cleanText.replace(
-                Regex("<<<ACTIONS[\\s\\S]*?ACTIONS>>>"),
-                ""
-            ).trim()
-
-            parseActionsJsonString(actionsJsonStr, actions)?.let {
-                isGoalCompleted = it.first
-                if (extractedThought.isBlank() && it.second.isNotBlank()) {
-                    extractedThought = it.second
-                }
+        val parsedMeta: ParsedActionsPayload? = when {
+            rawText.contains("<<<ACTIONS") && rawText.contains("ACTIONS>>>") -> {
+                val actionsJsonStr = rawText.substringAfter("<<<ACTIONS")
+                    .substringBefore("ACTIONS>>>")
+                    .trim()
+                cleanText = cleanText.replace(
+                    Regex("<<<ACTIONS[\\s\\S]*?ACTIONS>>>"),
+                    ""
+                ).trim()
+                parseActionsJsonString(actionsJsonStr, actions)
             }
-        } 
-        // 2b. Extract embedded markdown ```json blocks if model formatted that way
-        else if (rawText.contains("```json") && rawText.contains("\"actions\"")) {
-            val jsonBlock = rawText.substringAfter("```json").substringBefore("```").trim()
-            cleanText = cleanText.replace(Regex("```json[\\s\\S]*?```"), "").trim()
-            parseActionsJsonString(jsonBlock, actions)?.let {
-                isGoalCompleted = it.first
-                if (extractedThought.isBlank() && it.second.isNotBlank()) {
-                    extractedThought = it.second
-                }
+            rawText.contains("<<<ACTIONS") -> {
+                val actionsJsonStr = rawText.substringAfter("<<<ACTIONS").trim()
+                cleanText = cleanText.replace(Regex("<<<ACTIONS[\\s\\S]*$"), "").trim()
+                parseActionsJsonString(actionsJsonStr, actions)
             }
-        } else if (rawText.contains("```") && rawText.contains("\"actions\"")) {
-            val jsonBlock = rawText.substringAfter("```").substringBefore("```").trim()
-            cleanText = cleanText.replace(Regex("```[\\s\\S]*?```"), "").trim()
-            parseActionsJsonString(jsonBlock, actions)?.let {
-                isGoalCompleted = it.first
-                if (extractedThought.isBlank() && it.second.isNotBlank()) {
-                    extractedThought = it.second
-                }
+            rawText.contains("```json") && rawText.contains("\"actions\"") -> {
+                val jsonBlock = rawText.substringAfter("```json").substringBefore("```").trim()
+                cleanText = cleanText.replace(Regex("```json[\\s\\S]*?```"), "").trim()
+                parseActionsJsonString(jsonBlock, actions)
             }
+            rawText.contains("```") && rawText.contains("\"actions\"") -> {
+                val jsonBlock = rawText.substringAfter("```").substringBefore("```").trim()
+                cleanText = cleanText.replace(Regex("```[\\s\\S]*?```"), "").trim()
+                parseActionsJsonString(jsonBlock, actions)
+            }
+            else -> null
         }
 
-        // 3. Fallback / Natural Language Dual-Layer Intent Extraction:
-        // Even if the AI generated natural text without strict JSON tags (e.g. "I am opening YouTube for you"),
-        // or the user asked for a device action, extract and execute the actions so the AI NEVER fails to perform!
-        if (actions.isEmpty()) {
-            val extractedFromPrompt = parseLocalFallbackActions(originalPrompt)
-            val extractedFromAiText = parseLocalFallbackActions(cleanText)
-            actions.addAll(extractedFromPrompt)
-            for (act in extractedFromAiText) {
-                if (actions.none { it.type == act.type }) {
-                    actions.add(act)
+        parsedMeta?.let {
+            isGoalCompleted = it.isGoalCompleted
+            needsUserInput = it.needsUserInput
+            if (it.stepTitle.isNotBlank()) stepTitle = it.stepTitle
+            if (extractedThought.isBlank() && it.thought.isNotBlank()) extractedThought = it.thought
+            followUpOptions.addAll(it.followUpOptions)
+        }
+
+        // If the AI explicitly emitted ASK_USER, surface its question & options cleanly and pause for user input
+        val askAction = actions.firstOrNull { it.type == "ASK_USER" }
+        if (askAction != null) {
+            needsUserInput = true
+            isGoalCompleted = true
+            val q = (askAction.params["question"] as? String)?.trim().orEmpty()
+            if (q.isNotBlank() && cleanText.isBlank()) {
+                cleanText = q
+            } else if (q.isNotBlank() && !cleanText.contains(q)) {
+                cleanText = "$cleanText\n\n$q".trim()
+            }
+            val rawOpts = askAction.params["options"]
+            if (rawOpts is JSONArray) {
+                for (i in 0 until rawOpts.length()) {
+                    val opt = rawOpts.optString(i, "").trim()
+                    if (opt.isNotBlank() && opt !in followUpOptions) {
+                        followUpOptions.add(opt)
+                    }
                 }
             }
         }
 
         if (extractedThought.isBlank()) {
             extractedThought = if (actions.isNotEmpty()) {
-                "Cloud AI directive analyzed. Planned ${actions.size} action(s): ${actions.joinToString { it.type }}."
+                "Next actions: ${actions.joinToString { it.type.replace('_', ' ').lowercase() }}."
             } else {
-                "Cloud AI conversational query answered."
+                ""
+            }
+        }
+
+        val resolvedTitle = stepTitle.ifBlank {
+            when {
+                needsUserInput -> "Asking for your input"
+                actions.any { it.type == "OBSERVE_SCREEN" } -> "Observing active screen"
+                actions.isNotEmpty() -> {
+                    val first = actions.first().type.replace('_', ' ').lowercase()
+                        .replaceFirstChar { it.uppercase() }
+                    if (actions.size > 1) "$first (+${actions.size - 1} more)" else first
+                }
+                else -> "Answered directly"
             }
         }
 
         return AutonomousAIResult(
-            text = if (cleanText.isNotBlank()) cleanText else "Directive executed successfully.",
+            text = cleanText.trim(),
             thought = extractedThought,
             actionsToExecute = actions,
             isGoalCompleted = isGoalCompleted,
             searchSources = emptyList(),
-            rawResponse = rawPayload
+            rawResponse = rawPayload,
+            stepTitle = resolvedTitle.take(60),
+            followUpOptions = followUpOptions.distinct().take(4),
+            needsUserInput = needsUserInput
         )
     }
 
-    private fun parseActionsJsonString(jsonStr: String, outActions: MutableList<AutonomousAction>): Pair<Boolean, String>? {
+    private fun parseActionsJsonString(jsonStr: String, outActions: MutableList<AutonomousAction>): ParsedActionsPayload? {
         return try {
             if (jsonStr.startsWith("{")) {
                 val actionsObj = JSONObject(jsonStr)
                 val completed = actionsObj.optBoolean("isGoalCompleted", true)
                 val thought = actionsObj.optString("thought", "")
+                val stepTitle = actionsObj.optString("stepTitle", "").trim()
+                val needsInput = actionsObj.optBoolean("needsUserInput", false)
+                val opts = mutableListOf<String>()
+                val followArr = actionsObj.optJSONArray("followUpOptions")
+                if (followArr != null) {
+                    for (i in 0 until followArr.length()) {
+                        val opt = followArr.optString(i, "").trim()
+                        if (opt.isNotBlank()) opts.add(opt)
+                    }
+                }
                 val jsonArray = actionsObj.optJSONArray("actions")
                 if (jsonArray != null) {
                     for (i in 0 until jsonArray.length()) {
@@ -883,7 +974,7 @@ class GeminiService {
                         outActions.add(AutonomousAction(type, params))
                     }
                 }
-                Pair(completed, thought)
+                ParsedActionsPayload(completed, thought, stepTitle, opts, needsInput)
             } else if (jsonStr.startsWith("[")) {
                 val jsonArray = JSONArray(jsonStr)
                 for (i in 0 until jsonArray.length()) {
@@ -899,7 +990,7 @@ class GeminiService {
                     }
                     outActions.add(AutonomousAction(type, params))
                 }
-                Pair(true, "")
+                ParsedActionsPayload(true, "")
             } else null
         } catch (e: Exception) {
             Log.e(tag, "Error parsing JSON actions string: ${e.message}")
@@ -908,9 +999,10 @@ class GeminiService {
     }
 
     /**
-     * Local On-Device Offline Neural Engine.
-     * Operates 100% offline with rich conversational intelligence, deterministic NLP intent classification,
-     * device telemetry awareness, and direct action dispatching.
+     * Local On-Device Offline Engine.
+     * Operates 100% offline for explicit device actions (flashlight, volume, media,
+     * alarms/timers, diagnostics, navigation, app launch, settings, screenshots) without
+     * ever blindly clicking dialogs or inventing fake actions on questions.
      */
     fun processOfflineNeuralEngine(
         prompt: String,
@@ -919,24 +1011,12 @@ class GeminiService {
     ): AutonomousAIResult {
         val p = prompt.lowercase().trim()
         val actions = mutableListOf<AutonomousAction>()
-        var thought = "Offline On-Device Neural Engine active. Local semantic parsing."
+        var thought = "Offline mode active — handling locally on device."
         var responseText = ""
-        var isGoalCompleted = true
+        val isGoalCompleted = true
+        var isOfflineError = false
 
-        // 1. Check for modal / permission dialogs in context
-        if (deviceContext.contains("Accept all", ignoreCase = true) || deviceContext.contains("I agree", ignoreCase = true) || deviceContext.contains("Agree", ignoreCase = true)) {
-            val modalTarget = if (deviceContext.contains("Accept all", ignoreCase = true)) "Accept all" else "Agree"
-            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to modalTarget)))
-            thought += " Detected modal consent dialog on screen. Auto-clicked ($modalTarget)."
-            isGoalCompleted = false
-        } else if (deviceContext.contains("Allow", ignoreCase = true) || deviceContext.contains("Continue", ignoreCase = true)) {
-            val modalTarget = if (deviceContext.contains("Allow", ignoreCase = true)) "Allow" else "Continue"
-            actions.add(AutonomousAction("ACCESSIBILITY_CLICK", mapOf("target" to modalTarget)))
-            thought += " Detected permission dialog. Auto-clicked ($modalTarget)."
-            isGoalCompleted = false
-        }
-
-        // 2. Comprehensive intent & action extraction
+        // Parse explicit local device actions only (never blindly auto-click Allow/Agree/Continue!)
         val localActions = parseLocalFallbackActions(prompt)
         actions.addAll(localActions)
 
@@ -975,11 +1055,6 @@ class GeminiService {
                     responseText = "Resumed music playback."
                     thought = "Dispatched KEYCODE_MEDIA_PLAY to AudioManager."
                 }
-            }
-            actions.any { it.type == "ACCESSIBILITY_CLICK" } -> {
-                val target = actions.first { it.type == "ACCESSIBILITY_CLICK" }.params["target"] as? String ?: "element"
-                responseText = "Switched to $target."
-                thought = "Targeted on-screen tab/element '$target' and dispatched click action."
             }
             actions.any { it.type == "MEDIA_PLAY_PAUSE" } -> {
                 responseText = "Toggled music playback."
@@ -1110,7 +1185,30 @@ class GeminiService {
                 thought = "Dispatched system Settings intent for '$settingType'."
             }
 
-            // Timer & Notes
+            actions.any { it.type == "PLAY_STORE_SEARCH" } -> {
+                val q = actions.first { it.type == "PLAY_STORE_SEARCH" }.params["query"] as? String ?: prompt
+                responseText = "Searching Play Store for '$q'."
+                thought = "Opened Play Store search query: $q."
+            }
+            actions.any { it.type == "LOCK_SCREEN" } -> {
+                responseText = "Locked device screen."
+                thought = "Triggered system lock screen action locally."
+            }
+
+            // Alarms, Timers & Notes
+            actions.any { it.type == "SET_ALARM" } -> {
+                val params = actions.first { it.type == "SET_ALARM" }.params
+                val h = (params["hour"] as? Number)?.toInt() ?: 7
+                val m = (params["minute"] as? Number)?.toInt() ?: 0
+                val amPm = if (h >= 12) "PM" else "AM"
+                val h12 = when {
+                    h == 0 -> 12
+                    h > 12 -> h - 12
+                    else -> h
+                }
+                responseText = String.format(Locale.getDefault(), "Set alarm for %d:%02d %s.", h12, m, amPm)
+                thought = "Dispatched AlarmClock SET_ALARM offline."
+            }
             actions.any { it.type == "SET_TIMER" } -> {
                 val min = actions.first { it.type == "SET_TIMER" }.params["minutes"] as? Int ?: 5
                 responseText = "Set a timer for $min minute(s)."
@@ -1176,18 +1274,32 @@ class GeminiService {
                 thought = "Processed conversational greeting."
             }
 
-            // General / Offline knowledge fallback
+            // General / Offline fallback — be honest when internet is required
             else -> {
-                responseText = "Understood. Executing directive '$prompt' with on-device autonomous intelligence."
-                thought = "Processed directive via Local Intent Parser."
+                isOfflineError = true
+                responseText = "You're currently offline, so I couldn't reach the cloud AI to answer \"$prompt\".\n\nOffline actions still work right now—try flashlight, volume, music controls, alarms/timers, opening apps, battery status, time/date, screenshot, or lock screen."
+                thought = "No internet connection and no unambiguous local device command matched."
             }
+        }
+
+        val offlineTitle = when {
+            actions.isNotEmpty() -> {
+                val label = actions.first().type.replace('_', ' ').lowercase()
+                    .replaceFirstChar { it.uppercase() }
+                "Offline action: $label"
+            }
+            isOfflineError -> "Offline — needs internet"
+            else -> "Handled offline"
         }
 
         return AutonomousAIResult(
             text = responseText,
             thought = thought,
             actionsToExecute = actions,
-            isGoalCompleted = isGoalCompleted
+            isGoalCompleted = isGoalCompleted,
+            isError = isOfflineError,
+            stepTitle = offlineTitle,
+            isOffline = true
         )
     }
 
@@ -1199,6 +1311,16 @@ class GeminiService {
         val actions = mutableListOf<AutonomousAction>()
         val p = prompt.lowercase().trim()
         if (p.isBlank()) return actions
+
+        // Guard: NEVER infer device actions from read-only inspection, analytical, or general question prompts
+        val readOnlySignals = listOf(
+            "inspect", "analyze", "analyse", "describe", "tell me what", "what is on",
+            "what's on", "what do you see", "identify button", "read my screen",
+            "explain ", "summarize", "summarise", "translate ", "solve ", "why ", "how does"
+        )
+        if (readOnlySignals.any { p.contains(it) } || (p.endsWith("?") && !p.startsWith("can you open") && !p.startsWith("can you call") && !p.startsWith("can you turn"))) {
+            return actions
+        }
 
         // 0. In-App Tab Navigation / App Section Switching (ONLY for short single-step commands)
         val isMultiStepPrompt = p.contains(",") || p.contains(" after ") || p.contains(" and then ") ||
@@ -1289,10 +1411,12 @@ class GeminiService {
             actions.add(AutonomousAction("FLASHLIGHT", mapOf("state" to false)))
         }
 
-        // 2. Volume Controls
-        if (p.contains("volume") || p.contains("sound") || p.contains("mute") || p.contains("unmute")) {
-            val num = Regex("(\\d+)%?").find(p)?.groupValues?.get(1)?.toIntOrNull()
-            if (num != null && (p.contains("to") || p.contains("at") || p.contains("set") || p.contains("%"))) {
+        // 2. Volume Controls (require explicit percentage or adjustment phrase to avoid stray digits like "1.")
+        if (p.contains("volume") || p.contains("mute") || p.contains("unmute")) {
+            val pctMatch = Regex("(?:to|at|set)\\s+(\\d{1,3})\\s*%?|(\\d{1,3})\\s*%").find(p)
+            val num = (pctMatch?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+                ?: pctMatch?.groupValues?.get(2)?.takeIf { it.isNotBlank() })?.toIntOrNull()
+            if (num != null) {
                 actions.add(AutonomousAction("VOLUME", mapOf("percentage" to num.coerceIn(0, 100))))
             } else if (p.contains("mute") || p.contains("silence") || p.contains("zero")) {
                 actions.add(AutonomousAction("VOLUME", mapOf("percentage" to 0)))
@@ -1466,7 +1590,7 @@ class GeminiService {
             actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "NOTIFICATIONS")))
         } else if (p.contains("quick setting")) {
             actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "QUICK_SETTINGS")))
-        } else if (p == "lock" || p == "lock screen" || p == "lock phone") {
+        } else if (p == "lock" || p == "lock screen" || p == "lock phone" || p.contains("turn off screen") || p.contains("turn off my screen") || p == "off screen" || p == "off my screen") {
             actions.add(AutonomousAction("ACCESSIBILITY_GLOBAL", mapOf("action" to "LOCK")))
         }
 
@@ -1525,6 +1649,27 @@ class GeminiService {
         }
 
         // 17. Timers, Alarms, Notes, Clipboard
+        if (p.contains("alarm")) {
+            val timeMatch = Regex("(?:for|at)\\s+(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?").find(p)
+            if (timeMatch != null) {
+                var hour = timeMatch.groupValues[1].toIntOrNull() ?: 7
+                val minute = timeMatch.groupValues[2].toIntOrNull() ?: 0
+                val meridiem = timeMatch.groupValues[3]
+                if (meridiem == "pm" && hour < 12) hour += 12
+                if (meridiem == "am" && hour == 12) hour = 0
+                actions.add(
+                    AutonomousAction(
+                        "SET_ALARM",
+                        mapOf(
+                            "hour" to hour.coerceIn(0, 23),
+                            "minute" to minute.coerceIn(0, 59),
+                            "label" to "Alarm"
+                        )
+                    )
+                )
+            }
+        }
+
         if (p.contains("timer for ") || p.contains("set timer") || p.contains("minute timer")) {
             val minutes = Regex("(\\d+)\\s*(min|minute)").find(p)?.groupValues?.get(1)?.toIntOrNull() ?: 5
             actions.add(AutonomousAction("SET_TIMER", mapOf("minutes" to minutes, "label" to "Autonomous AI Timer")))

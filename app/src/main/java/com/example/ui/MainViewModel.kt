@@ -260,7 +260,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val updated = task.copy(isEnabled = !task.isEnabled)
             repository.updateTask(updated)
             if (updated.isEnabled) {
-                coreEngine.scheduleExactAlarm(updated)
+                if (updated.scheduledTimeMillis <= System.currentTimeMillis()) {
+                    coreEngine.rescheduleAllEnabledTasks()
+                } else {
+                    coreEngine.scheduleExactAlarm(updated)
+                }
             } else {
                 coreEngine.cancelScheduledAlarm(task.id)
             }

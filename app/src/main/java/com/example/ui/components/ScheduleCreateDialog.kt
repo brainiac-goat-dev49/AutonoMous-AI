@@ -60,7 +60,12 @@ import com.example.ui.theme.PurpleAccent
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import android.app.TimePickerDialog
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.ui.platform.LocalContext
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -70,17 +75,21 @@ fun ScheduleCreateDialog(
     onDismiss: () -> Unit,
     onSave: (title: String, prompt: String, timeMillis: Long, repeat: String, actionType: String) -> Unit
 ) {
+    val context = LocalContext.current
     var title by remember { mutableStateOf("") }
     var prompt by remember { mutableStateOf("") }
     var delayMinutes by remember { mutableLongStateOf(15L) }
+    var customTimeMillis by remember { mutableStateOf<Long?>(null) }
     var repeatInterval by remember { mutableStateOf(ScheduledTask.REPEAT_NONE) }
     var actionType by remember { mutableStateOf(ScheduledTask.ACTION_SPEAK_NOTIFY) }
 
     val presets = listOf(
-        Pair("Morning Briefing", "Provide a morning briefing with time, device battery status, and motivational quote for today."),
-        Pair("Hourly Health Check", "Perform background diagnostic on RAM and battery, log status and alert if battery is under 20%."),
-        Pair("Evening Routine", "Summarize the evening news headlines, adjust volume to 30%, and prepare for night mode."),
-        Pair("Water & Break Reminder", "Remind user to drink water, stretch, and check system performance.")
+        Triple("Morning Briefing", "Provide a morning briefing with time, device battery status, and today's priorities.", ScheduledTask.ACTION_SPEAK_NOTIFY),
+        Triple("Hourly Health Check", "Check battery status and RAM usage and log system health.", ScheduledTask.ACTION_SILENT_LOG),
+        Triple("Night Volume 20%", "Set volume to 20%", ScheduledTask.ACTION_DEVICE_ACTION),
+        Triple("Flashlight Off", "Turn off flashlight", ScheduledTask.ACTION_DEVICE_ACTION),
+        Triple("Lock Screen", "Lock screen", ScheduledTask.ACTION_DEVICE_ACTION),
+        Triple("Battery Check", "Battery status", ScheduledTask.ACTION_DEVICE_ACTION)
     )
 
     Dialog(onDismissRequest = onDismiss) {
@@ -139,20 +148,27 @@ fun ScheduleCreateDialog(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     presets.forEach { preset ->
+                        val isOfflinePreset = preset.third == ScheduledTask.ACTION_DEVICE_ACTION
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(DarkSurfaceHighlight)
+                                .background(if (isOfflinePreset) EmeraldSuccess.copy(alpha = 0.14f) else DarkSurfaceHighlight)
+                                .border(
+                                    0.8.dp,
+                                    if (isOfflinePreset) EmeraldSuccess.copy(alpha = 0.45f) else DarkBorder,
+                                    RoundedCornerShape(8.dp)
+                                )
                                 .clickable {
                                     title = preset.first
                                     prompt = preset.second
+                                    actionType = preset.third
                                 }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
                             Text(
-                                text = preset.first,
+                                text = if (isOfflinePreset) "⚡ ${preset.first}" else preset.first,
                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                                color = TextPrimary
+                                color = if (isOfflinePreset) EmeraldSuccess else TextPrimary
                             )
                         }
                     }
@@ -210,7 +226,9 @@ fun ScheduleCreateDialog(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     val timeOptions = listOf(
@@ -223,8 +241,11 @@ fun ScheduleCreateDialog(
 
                     timeOptions.forEach { (mins, label) ->
                         FilterChip(
-                            selected = delayMinutes == mins,
-                            onClick = { delayMinutes = mins },
+                            selected = customTimeMillis == null && delayMinutes == mins,
+                            onClick = {
+                                customTimeMillis = null
+                                delayMinutes = mins
+                            },
                             label = { Text(label, fontSize = 11.sp) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = CyanPrimary,
@@ -236,7 +257,44 @@ fun ScheduleCreateDialog(
                     }
                 }
 
-                val targetExecutionTime = System.currentTimeMillis() + (delayMinutes * 60 * 1000L)
+                Spacer(modifier = Modifier.height(6.dp))
+
+                OutlinedButton(
+                    onClick = {
+                        val cal = Calendar.getInstance()
+                        TimePickerDialog(
+                            context,
+                            { _, hourOfDay, minute ->
+                                val picked = Calendar.getInstance().apply {
+                                    set(Calendar.HOUR_OF_DAY, hourOfDay)
+                                    set(Calendar.MINUTE, minute)
+                                    set(Calendar.SECOND, 0)
+                                    set(Calendar.MILLISECOND, 0)
+                                    if (timeInMillis <= System.currentTimeMillis() + 10_000L) {
+                                        add(Calendar.DAY_OF_YEAR, 1)
+                                    }
+                                }
+                                customTimeMillis = picked.timeInMillis
+                            },
+                            cal.get(Calendar.HOUR_OF_DAY),
+                            cal.get(Calendar.MINUTE),
+                            false
+                        ).show()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, CyanPrimary.copy(alpha = 0.5f))
+                ) {
+                    Icon(Icons.Default.Schedule, contentDescription = null, tint = CyanPrimary, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (customTimeMillis != null) "Change Exact Time" else "Pick Exact Clock Time",
+                        color = CyanPrimary,
+                        fontSize = 12.sp
+                    )
+                }
+
+                val targetExecutionTime = customTimeMillis ?: (System.currentTimeMillis() + (delayMinutes * 60 * 1000L))
                 val formattedTargetTime = SimpleDateFormat("EEE, MMM d 'at' h:mm a", Locale.getDefault())
                     .format(Date(targetExecutionTime))
 
@@ -244,7 +302,7 @@ fun ScheduleCreateDialog(
                     text = "Will trigger: $formattedTargetTime",
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                     color = EmeraldSuccess,
-                    modifier = Modifier.padding(top = 4.dp)
+                    modifier = Modifier.padding(top = 6.dp)
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))

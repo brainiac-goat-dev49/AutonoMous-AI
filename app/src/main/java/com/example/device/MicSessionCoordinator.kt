@@ -33,6 +33,19 @@ object MicSessionCoordinator {
     private val _isAttachmentPickerOpen = MutableStateFlow(false)
     val isAttachmentPickerOpen: StateFlow<Boolean> = _isAttachmentPickerOpen.asStateFlow()
 
+    @Volatile
+    var lastMicReleaseMs: Long = 0L
+        private set
+
+    fun markMicReleased() {
+        lastMicReleaseMs = System.currentTimeMillis()
+    }
+
+    fun remainingCooldownMs(minGapMs: Long = 550L): Long {
+        val elapsed = System.currentTimeMillis() - lastMicReleaseMs
+        return (minGapMs - elapsed).coerceAtLeast(0L)
+    }
+
     fun setHudOverlayOpen(open: Boolean) {
         _isHudOverlayOpen.value = open
         if (!open) {
@@ -79,12 +92,13 @@ object MicSessionCoordinator {
     }
 
     fun observeBackgroundAllowed() = combine(
-        _isHudOverlayOpen,
-        _isHudDictationActive,
-        _isAppVoiceActive,
-        _isTtsSpeaking,
-        _isPhoneCallActive
-    ) { hudOpen, hudDictation, appVoice, ttsSpeaking, inCall ->
-        !hudOpen && !hudDictation && !appVoice && !ttsSpeaking && !inCall
+        combine(_isHudOverlayOpen, _isHudDictationActive, _isAppVoiceActive) { hudOpen, hudDictation, appVoice ->
+            !hudOpen && !hudDictation && !appVoice
+        },
+        combine(_isTtsSpeaking, _isPhoneCallActive, _isAttachmentPickerOpen) { ttsSpeaking, inCall, pickerOpen ->
+            !ttsSpeaking && !inCall && !pickerOpen
+        }
+    ) { noUiMic, noAudioBlocker ->
+        noUiMic && noAudioBlocker
     }
 }

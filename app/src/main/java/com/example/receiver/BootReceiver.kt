@@ -23,6 +23,8 @@ class BootReceiver : BroadcastReceiver() {
         val isBootAction = action == Intent.ACTION_BOOT_COMPLETED ||
                 action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
                 action == Intent.ACTION_MY_PACKAGE_REPLACED ||
+                action == Intent.ACTION_TIME_CHANGED ||
+                action == Intent.ACTION_TIMEZONE_CHANGED ||
                 action == "android.intent.action.QUICKBOOT_POWERON" ||
                 action == "com.htc.intent.action.QUICKBOOT_POWERON" ||
                 action == "android.intent.action.REBOOT"
@@ -31,17 +33,14 @@ class BootReceiver : BroadcastReceiver() {
             val pendingResult = goAsync()
             CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    // 1. Reschedule all active routines & alarms
-                    val enabledTasks = AutonomousApp.repository.enabledTasks.first()
-                    val currentTime = System.currentTimeMillis()
-                    for (task in enabledTasks) {
-                        if (task.scheduledTimeMillis > currentTime) {
-                            AutonomousApp.coreEngine.scheduleExactAlarm(task)
-                        }
-                    }
+                    // 1. Reschedule all active routines & alarms (including advancing overdue repeats)
+                    AutonomousApp.coreEngine.rescheduleAllEnabledTasks()
 
-                    // 2. Start persistent background service
-                    if (AutonomousApp.preferencesManager.isBackgroundServiceEnabled) {
+                    // 2. Start persistent background service if enabled
+                    if (action != Intent.ACTION_TIME_CHANGED &&
+                        action != Intent.ACTION_TIMEZONE_CHANGED &&
+                        AutonomousApp.preferencesManager.isBackgroundServiceEnabled
+                    ) {
                         AutonomousBackgroundService.startService(context)
                         Log.i(tag, "AutonoMous AI background service auto-started on boot.")
                     }

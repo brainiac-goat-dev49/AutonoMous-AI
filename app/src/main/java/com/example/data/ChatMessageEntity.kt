@@ -17,5 +17,7 @@ data class ChatMessageEntity(
     val isAwaitingConfirmation: Boolean,
     val sessionId: String = "default",
     val isError: Boolean = false,
-    val retryPrompt: String? = null
+    val retryPrompt: String? = null,
+    val stepsJson: String = "[]",
+    val followUpOptionsJson: String = "[]"
 )

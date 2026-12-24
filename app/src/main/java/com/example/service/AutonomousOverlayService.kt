@@ -148,12 +148,15 @@ import com.example.device.MicSessionCoordinator
 import com.example.device.PendingAttachment
 import com.example.device.SpeechRecognitionHelper
 import com.example.ui.AttachmentPickerActivity
+import com.example.ui.components.AutonomousStepsTimeline
 import com.example.ui.components.ChatHistoryContent
 import com.example.ui.components.ChatHistorySidebar
+import com.example.ui.components.FormattedMessageText
 import com.example.ui.components.ListeningWaveformBars
 import com.example.ui.components.OverlayMediaPickerSheet
 import com.example.ui.components.VoiceSynthesizerDots
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.DarkBackground
 import com.example.ui.theme.DarkBorder
@@ -183,13 +186,23 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
     companion object {
         const val ACTION_SHOW_OVERLAY = "com.example.action.SHOW_OVERLAY"
         const val ACTION_HIDE_OVERLAY = "com.example.action.HIDE_OVERLAY"
+        const val EXTRA_OPENED_BY_WAKE_WORD = "extra_opened_by_wake_word"
+        const val EXTRA_INITIAL_COMMAND = "extra_initial_command"
 
         private var instance: AutonomousOverlayService? = null
         fun getInstance(): AutonomousOverlayService? = instance
 
-        fun showOverlay(context: Context) {
+        fun showOverlay(
+            context: Context,
+            openedByWakeWord: Boolean = false,
+            initialCommand: String? = null
+        ) {
             val intent = Intent(context, AutonomousOverlayService::class.java).apply {
                 action = ACTION_SHOW_OVERLAY
+                putExtra(EXTRA_OPENED_BY_WAKE_WORD, openedByWakeWord)
+                if (!initialCommand.isNullOrBlank()) {
+                    putExtra(EXTRA_INITIAL_COMMAND, initialCommand)
+                }
             }
             context.startService(intent)
         }
@@ -206,6 +219,9 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
     private var overlayView: ComposeView? = null
     private var isOverlayAttached = false
     private var windowLayoutParams: WindowManager.LayoutParams? = null
+    private val openedByWakeWordFlow = MutableStateFlow(false)
+    private val wakeTriggerFlow = MutableStateFlow(0L)
+    private val initialCommandFlow = MutableStateFlow<String?>(null)
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val store = ViewModelStore()
@@ -266,15 +282,30 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_HIDE_OVERLAY -> hideOverlay()
-            else -> showOverlay()
+            else -> {
+                val openedByWake = intent?.getBooleanExtra(EXTRA_OPENED_BY_WAKE_WORD, false) ?: false
+                val initialCmd = intent?.getStringExtra(EXTRA_INITIAL_COMMAND)?.takeIf { it.isNotBlank() }
+                showOverlay(openedByWakeWord = openedByWake, initialCommand = initialCmd)
+            }
         }
         return START_NOT_STICKY
     }
 
-    private fun showOverlay() {
+    private fun showOverlay(
+        openedByWakeWord: Boolean = false,
+        initialCommand: String? = null
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
             stopSelf()
             return
+        }
+
+        openedByWakeWordFlow.value = openedByWakeWord
+        if (!initialCommand.isNullOrBlank()) {
+            initialCommandFlow.value = initialCommand
+        }
+        if (openedByWakeWord) {
+            wakeTriggerFlow.value = System.currentTimeMillis()
         }
 
         if (isOverlayAttached) return
@@ -316,7 +347,14 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
 
             setContent {
                 MyApplicationTheme {
+                    val openedByWake by openedByWakeWordFlow.collectAsState()
+                    val wakeTriggerId by wakeTriggerFlow.collectAsState()
+                    val pendingInitialCmd by initialCommandFlow.collectAsState()
                     AutonomousEllaOverlayContent(
+                        openedByWakeWord = openedByWake,
+                        wakeTriggerId = wakeTriggerId,
+                        initialCommand = pendingInitialCmd,
+                        onInitialCommandConsumed = { initialCommandFlow.value = null },
                         onDismiss = { hideOverlay() },
                         onExecuteCommand = { cmd, attachment ->
                             CoroutineScope(Dispatchers.IO).launch {
@@ -386,6 +424,10 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AutonomousEllaOverlayContent(
+    openedByWakeWord: Boolean = false,
+    wakeTriggerId: Long = 0L,
+    initialCommand: String? = null,
+    onInitialCommandConsumed: () -> Unit = {},
     onDismiss: () -> Unit,
     onExecuteCommand: (String, PendingAttachment?) -> Unit
 ) {
@@ -398,9 +440,10 @@ fun AutonomousEllaOverlayContent(
     var hasCopiedLastResponse by remember { mutableStateOf(false) }
     var isDictationMode by remember { mutableStateOf(false) }
     var dictationBaseText by remember { mutableStateOf("") }
-    // Open HUD directly in live voice-listening ||||| waveform mode by default
-    var isVoiceInputVisible by remember { mutableStateOf(true) }
-    var isManualMicMuted by remember { mutableStateOf(false) }
+    // Only auto-open in live voice-listening ||||| mode when launched by the wake word.
+    var isVoiceInputVisible by remember { mutableStateOf(openedByWakeWord) }
+    var autoListenArmed by remember { mutableStateOf(openedByWakeWord) }
+    var isManualMicMuted by remember { mutableStateOf(!openedByWakeWord) }
     var showMediaPickerSheet by remember { mutableStateOf(false) }
 
     val isExecuting by AutonomousApp.coreEngine.isExecuting.collectAsState()
@@ -434,6 +477,44 @@ fun AutonomousEllaOverlayContent(
     latestIsDictation.value = isDictationMode
     latestBaseText.value = dictationBaseText
 
+    // Disarm continuous HUD voice listening so it NEVER re-toggles automatically after an action completes.
+    val disarmVoiceAfterAction: () -> Unit = {
+        autoListenArmed = false
+        isVoiceInputVisible = false
+        isManualMicMuted = true
+        isDictationMode = false
+        MicSessionCoordinator.setHudDictationActive(false)
+        speechHelper?.stopListening()
+    }
+
+    val executeAndDisarm: (String, PendingAttachment?) -> Unit = { cmd, att ->
+        disarmVoiceAfterAction()
+        onExecuteCommand(cmd, att)
+    }
+
+    // Re-arm voice input when a fresh wake-word trigger arrives while overlay is already visible
+    val initialWakeTrigger = remember { wakeTriggerId }
+    LaunchedEffect(wakeTriggerId) {
+        if (wakeTriggerId != 0L && wakeTriggerId != initialWakeTrigger && openedByWakeWord) {
+            chatInputText = ""
+            isVoiceInputVisible = true
+            autoListenArmed = true
+            isManualMicMuted = false
+            isDictationMode = false
+            MicSessionCoordinator.setHudDictationActive(false)
+            AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
+        }
+    }
+
+    // Execute any trailing command spoken immediately after the wake word (e.g. "Hey Autonomous pause music")
+    LaunchedEffect(initialCommand) {
+        val cmd = initialCommand?.trim()
+        if (!cmd.isNullOrBlank()) {
+            onInitialCommandConsumed()
+            executeAndDisarm(cmd, null)
+        }
+    }
+
     DisposableEffect(Unit) {
         // Tell background service immediately to release the microphone
         MicSessionCoordinator.setHudOverlayOpen(true)
@@ -450,7 +531,8 @@ fun AutonomousEllaOverlayContent(
                     isDictationMode = false
                     MicSessionCoordinator.setHudDictationActive(false)
                 } else {
-                    onExecuteCommand(text, null)
+                    // Execute once and disarm HUD mic so it does NOT re-toggle after finishing
+                    executeAndDisarm(text, null)
                 }
             },
             onPartialText = { partial ->
@@ -470,27 +552,28 @@ fun AutonomousEllaOverlayContent(
 
         onDispose {
             MicSessionCoordinator.setHudDictationActive(false)
-            MicSessionCoordinator.setHudOverlayOpen(false)
             helper.destroy()
+            MicSessionCoordinator.markMicReleased()
+            MicSessionCoordinator.setHudOverlayOpen(false)
         }
     }
 
-    // Coordinate microphone state cleanly for TTS, phone calls, picker, and dictation
-    LaunchedEffect(isSpeaking, isPhoneCallActive, isPickerOpen, isDictationMode, isManualMicMuted, speechHelper) {
+    // Coordinate microphone state cleanly: ONLY listen continuously when explicitly armed by wake word or mic tap
+    LaunchedEffect(isSpeaking, isPhoneCallActive, isPickerOpen, isDictationMode, autoListenArmed, isManualMicMuted, isExecuting, speechHelper) {
         val helper = speechHelper ?: return@LaunchedEffect
         when {
-            isSpeaking || isPhoneCallActive || isPickerOpen -> {
+            isSpeaking || isPhoneCallActive || isPickerOpen || isExecuting -> {
                 helper.pause()
             }
             isDictationMode -> {
-                // Handled explicitly by dictation toggle to give Android 180ms to release prior session
+                // Handled explicitly by dictation toggle to give Android time to release prior session
             }
-            isManualMicMuted -> {
+            !autoListenArmed || isManualMicMuted -> {
                 helper.stopListening()
             }
             else -> {
-                delay(350L)
-                if (!isSpeaking && !isPhoneCallActive && !isPickerOpen && !isDictationMode && !isManualMicMuted) {
+                delay(500L)
+                if (autoListenArmed && !isSpeaking && !isPhoneCallActive && !isPickerOpen && !isDictationMode && !isManualMicMuted && !isExecuting) {
                     helper.startListening(continuous = true)
                 }
             }
@@ -499,11 +582,7 @@ fun AutonomousEllaOverlayContent(
 
     // Switch from voice ||||| bar -> text input box cleanly
     val stopVoiceToTextMode: () -> Unit = {
-        isVoiceInputVisible = false
-        isManualMicMuted = true
-        isDictationMode = false
-        MicSessionCoordinator.setHudDictationActive(false)
-        speechHelper?.stopListening()
+        disarmVoiceAfterAction()
         AutonomousOverlayService.getInstance()?.setOverlayFocusable(true)
     }
 
@@ -511,12 +590,12 @@ fun AutonomousEllaOverlayContent(
     val enterLiveVoiceMode: () -> Unit = {
         chatInputText = ""
         isVoiceInputVisible = true
+        autoListenArmed = true
         isManualMicMuted = false
         isDictationMode = false
         MicSessionCoordinator.setHudDictationActive(false)
         keyboardController?.hide()
         AutonomousOverlayService.getInstance()?.setOverlayFocusable(false)
-        speechHelper?.startListening(continuous = true)
     }
 
     val captureCleanScreenAttachment: () -> Unit = {
@@ -709,6 +788,7 @@ fun AutonomousEllaOverlayContent(
                         verticalArrangement = Arrangement.Top,
                         contentPadding = PaddingValues(vertical = 4.dp)
                     ) {
+                        val latestAssistantId = chatMessages.lastOrNull { !it.isUser }?.id
                         items(chatMessages, key = { it.id }) { msg ->
                             if (msg.isUser) {
                                 UserMessageBubble(
@@ -724,6 +804,7 @@ fun AutonomousEllaOverlayContent(
                                 Box(modifier = Modifier.padding(vertical = 4.dp)) {
                                     EllaAssistantMessageCard(
                                         message = msg,
+                                        isLatestAssistant = msg.id == latestAssistantId,
                                         isSpeaking = isSpeaking,
                                         onToggleSpeak = {
                                             if (isSpeaking) {
@@ -742,7 +823,7 @@ fun AutonomousEllaOverlayContent(
                                         onRetry = {
                                             AutonomousApp.coreEngine.retryMessage(msg)
                                         },
-                                        onExecutePrompt = { p -> onExecuteCommand(p, null) }
+                                        onExecutePrompt = { p -> executeAndDisarm(p, null) }
                                     )
                                 }
                             }
@@ -810,7 +891,7 @@ fun AutonomousEllaOverlayContent(
                         onStopVoiceToText = stopVoiceToTextMode,
                         onOpenMediaPicker = { showMediaPickerSheet = !showMediaPickerSheet },
                         onDictationToggle = startHudDictation,
-                        onExecuteCommand = { cmd, att -> onExecuteCommand(cmd, att) },
+                        onExecuteCommand = { cmd, att -> executeAndDisarm(cmd, att) },
                         onClearInput = { chatInputText = "" }
                     )
                 }
@@ -908,6 +989,7 @@ fun AutonomousEllaOverlayContent(
                     verticalArrangement = Arrangement.Top,
                     contentPadding = PaddingValues(vertical = 4.dp)
                 ) {
+                    val latestAssistantId = chatMessages.lastOrNull { !it.isUser }?.id
                     items(chatMessages, key = { it.id }) { msg ->
                         if (msg.isUser) {
                             UserMessageBubble(
@@ -923,6 +1005,7 @@ fun AutonomousEllaOverlayContent(
                             Box(modifier = Modifier.padding(vertical = 4.dp)) {
                                 EllaAssistantMessageCard(
                                     message = msg,
+                                    isLatestAssistant = msg.id == latestAssistantId,
                                     isSpeaking = isSpeaking,
                                     onToggleSpeak = {
                                         if (isSpeaking) {
@@ -941,7 +1024,7 @@ fun AutonomousEllaOverlayContent(
                                     onRetry = {
                                         AutonomousApp.coreEngine.retryMessage(msg)
                                     },
-                                    onExecutePrompt = { p -> onExecuteCommand(p, null) }
+                                    onExecutePrompt = { p -> executeAndDisarm(p, null) }
                                 )
                             }
                         }
@@ -1034,7 +1117,7 @@ fun AutonomousEllaOverlayContent(
                     onStopVoiceToText = stopVoiceToTextMode,
                     onOpenMediaPicker = { showMediaPickerSheet = !showMediaPickerSheet },
                     onDictationToggle = startHudDictation,
-                    onExecuteCommand = { cmd, att -> onExecuteCommand(cmd, att) },
+                    onExecuteCommand = { cmd, att -> executeAndDisarm(cmd, att) },
                     onClearInput = { chatInputText = "" }
                 )
             }
@@ -1433,6 +1516,7 @@ fun OverlayBottomInputSection(
 @Composable
 fun EllaAssistantMessageCard(
     message: HudChatMessage,
+    isLatestAssistant: Boolean = false,
     isSpeaking: Boolean,
     onToggleSpeak: () -> Unit,
     onCopy: () -> Unit,
@@ -1483,16 +1567,34 @@ fun EllaAssistantMessageCard(
                 }
             }
 
-            // Main AI Response Text
-            Text(
-                text = message.text,
-                style = MaterialTheme.typography.bodyMedium.copy(
+            // Live multi-step autonomous accordions (Observe -> Think -> Act -> Wait -> Ask)
+            if (message.steps.isNotEmpty()) {
+                AutonomousStepsTimeline(
+                    steps = message.steps,
+                    isLightSurface = true
+                )
+                if (message.text.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+            }
+
+            // Main AI Response Text (Markdown + LaTeX rendered cleanly)
+            if (message.text.isNotBlank()) {
+                FormattedMessageText(
+                    text = message.text,
+                    textColor = if (isErr) Color(0xFF881337) else Color(0xFF1E293B),
+                    accentColor = if (isErr) RoseDanger else EllaGradient1,
+                    isLightSurface = true,
                     fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    fontWeight = FontWeight.Normal
-                ),
-                color = if (isErr) Color(0xFF881337) else Color(0xFF1E293B)
-            )
+                    lineHeight = 20.sp
+                )
+            } else if (message.isStreaming) {
+                Text(
+                    text = "Working through steps...",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = Color(0xFF64748B)
+                )
+            }
 
             if (isErr) {
                 Spacer(modifier = Modifier.height(10.dp))
@@ -1570,8 +1672,8 @@ fun EllaAssistantMessageCard(
                 }
             }
 
-            // Thought Accordion (BTS Reasoning)
-            if (!message.thought.isNullOrBlank()) {
+            // Legacy Thought Accordion (only for older saved messages without steps timeline)
+            if (message.steps.isEmpty() && !message.thought.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Box(
                     modifier = Modifier
@@ -1637,15 +1739,22 @@ fun EllaAssistantMessageCard(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     message.actionsExecuted.forEach { action ->
+                        val cleanAction = action
+                            .replace(Regex("[\\r\\n]+"), " ")
+                            .trim()
+                            .let { if (it.length > 48) it.take(45) + "…" else it }
                         Box(
                             modifier = Modifier
+                                .widthIn(max = 220.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(Color(0xFFDCFCE7))
                                 .border(0.5.dp, Color(0xFF86EFAC), RoundedCornerShape(8.dp))
                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                         ) {
                             Text(
-                                text = "⚡ $action",
+                                text = "⚡ $cleanAction",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold
@@ -1657,11 +1766,11 @@ fun EllaAssistantMessageCard(
                 }
             }
 
-            // Detected On-Screen Buttons from third-party apps
-            if (message.detectedButtons.isNotEmpty()) {
+            // Detected On-Screen Buttons (ONLY on latest AI message when awaiting user action confirmation!)
+            if (isLatestAssistant && message.isAwaitingConfirmation && message.detectedButtons.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "Tap on-screen button to trigger:",
+                    text = "Tap on-screen button to continue:",
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -1692,6 +1801,7 @@ fun EllaAssistantMessageCard(
 
                         Box(
                             modifier = Modifier
+                                .widthIn(max = 220.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(bg)
                                 .clickable {
@@ -1703,6 +1813,8 @@ fun EllaAssistantMessageCard(
                         ) {
                             Text(
                                 text = btn.label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.sp
@@ -1714,30 +1826,33 @@ fun EllaAssistantMessageCard(
                 }
             }
 
-            // Suggested follow-up prompt chips (matching Tecno Ella screenshot)
-            Spacer(modifier = Modifier.height(10.dp))
-            val followUps = listOf(
-                "Can you help me with a task?",
-                "I need help with something",
-                "Actually I have a question for you"
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                followUps.forEach { chipText ->
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFFF1F5F9))
-                            .border(0.8.dp, Color(0xFFE2E8F0), RoundedCornerShape(16.dp))
-                            .clickable { onExecutePrompt(chipText) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = chipText,
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontSize = 11.sp,
-                                color = Color(0xFF475569)
+            // Contextual AI follow-up chips (ONLY on the latest AI message when the AI genuinely asks for follow-up!)
+            if (isLatestAssistant && message.followUpOptions.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    message.followUpOptions.forEach { chipText ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xFFEEF2FF))
+                                .border(0.8.dp, EllaGradient1.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                                .clickable { onExecutePrompt(chipText) }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = chipText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = Color(0xFF3730A3)
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }

@@ -197,32 +197,38 @@ class AutonomousBackgroundService : Service() {
         return START_STICKY
     }
 
+    private fun handleWakeDetected(word: String, trailingCommand: String = "") {
+        Log.d(tag, "Hotword detected: '$word' (trailing='$trailingCommand')")
+        // Immediately reserve the mic for the HUD and release the background recognizer first
+        com.example.device.MicSessionCoordinator.setHudOverlayOpen(true)
+        speechHelper?.pause()
+        AutonomousApp.deviceActionManager.vibrate(80)
+        wakeScreenAndAlert()
+        serviceScope.launch {
+            kotlinx.coroutines.delay(350L)
+            launchScreenOverlay(
+                openedByWakeWord = trailingCommand.isBlank(),
+                initialCommand = trailingCommand.takeIf { it.isNotBlank() }
+            )
+        }
+    }
+
     private fun setupSpeechHelper() {
         speechHelper = SpeechRecognitionHelper(
             context = this,
             onHotwordDetected = { word ->
-                Log.d(tag, "Hotword detected: $word")
-                AutonomousApp.deviceActionManager.vibrate(80)
-                wakeScreenAndAlert()
-                launchScreenOverlay()
+                handleWakeDetected(word)
             },
             onCommandReceived = { command ->
-                Log.d(tag, "Voice command received in background: $command")
-                val wakeWord = AutonomousApp.preferencesManager.wakeWord.lowercase().trim()
-                val lowerCmd = command.lowercase().trim()
-                // Only auto-execute commands in background when they aren't just the wake word itself
-                if (lowerCmd.isNotBlank() && lowerCmd != wakeWord && command.length >= 2) {
-                    wakeScreenAndAlert()
-                    serviceScope.launch(Dispatchers.IO) {
-                        AutonomousApp.coreEngine.executeDirective(
-                            prompt = command,
-                            source = AutonomousLog.SOURCE_VOICE,
-                            speakOutput = true
-                        )
-                    }
-                }
+                // Background service runs strictly in wakeWordOnly mode and never executes arbitrary speech.
+                Log.d(tag, "Ignoring non-wake background speech callback: ${command.take(30)}")
             }
-        )
+        ).apply {
+            wakeWordOnly = true
+            onWakeCommand = { word, trailingCommand ->
+                handleWakeDetected(word, trailingCommand)
+            }
+        }
     }
 
     private fun startWakeListener() {
@@ -244,12 +250,14 @@ class AutonomousBackgroundService : Service() {
         }
 
         val wakeWord = AutonomousApp.preferencesManager.wakeWord.lowercase().trim()
-        val customList = mutableListOf(wakeWord)
-        listOf("hey autonomous", "autonomous", "jarvis", "computer", "ai").forEach {
+        val customList = mutableListOf<String>()
+        if (wakeWord.length >= 3) customList.add(wakeWord)
+        listOf("hey autonomous", "autonomous", "jarvis", "computer").forEach {
             if (!customList.contains(it)) {
                 customList.add(it)
             }
         }
+        speechHelper?.wakeWordOnly = true
         speechHelper?.wakeWords = customList
         speechHelper?.startListening(continuous = true)
         updateNotification("Active in background | Listening for '${AutonomousApp.preferencesManager.wakeWord}'")
@@ -260,12 +268,15 @@ class AutonomousBackgroundService : Service() {
         updateNotification("Active in background | Voice listener paused")
     }
 
-    private fun launchScreenOverlay() {
+    private fun launchScreenOverlay(
+        openedByWakeWord: Boolean = false,
+        initialCommand: String? = null
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
             Log.w(tag, "Overlay permission not granted, opening main activity instead")
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                putExtra("TRIGGER_VOICE_PROMPT", true)
+                putExtra("TRIGGER_VOICE_PROMPT", openedByWakeWord)
             }
             startActivity(openIntent)
             return
@@ -273,6 +284,10 @@ class AutonomousBackgroundService : Service() {
 
         val overlayIntent = Intent(this, AutonomousOverlayService::class.java).apply {
             action = AutonomousOverlayService.ACTION_SHOW_OVERLAY
+            putExtra(AutonomousOverlayService.EXTRA_OPENED_BY_WAKE_WORD, openedByWakeWord)
+            if (!initialCommand.isNullOrBlank()) {
+                putExtra(AutonomousOverlayService.EXTRA_INITIAL_COMMAND, initialCommand)
+            }
         }
         startService(overlayIntent)
     }

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -100,14 +101,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.AutonomousApp
 import com.example.data.AutonomousLog
 import com.example.data.HudChatMessage
 import com.example.ui.MainViewModel
+import com.example.ui.components.AutonomousStepsTimeline
 import com.example.ui.components.ChatHistorySidebar
 import com.example.ui.components.CoreOrbVisualizer
+import com.example.ui.components.FormattedMessageText
 import com.example.ui.components.SoundWaveVisualizer
 import com.example.ui.components.TelemetryCard
 import com.example.ui.components.VoiceSynthesizerDots
@@ -867,7 +871,9 @@ fun DashboardScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                val latestAssistantId = chatMessages.lastOrNull { !it.isUser }?.id
                 chatMessages.takeLast(8).forEach { msg ->
+                    val isLatestAssistant = !msg.isUser && msg.id == latestAssistantId
                     if (msg.isUser) {
                         // User message bubble with hover copy icon
                         val bubbleInteraction = remember { MutableInteractionSource() }
@@ -993,13 +999,32 @@ fun DashboardScreen(
 
                                 Spacer(modifier = Modifier.height(8.dp))
 
-                                Text(
-                                    text = msg.text,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        lineHeight = 20.sp,
-                                        color = TextPrimary
+                                if (msg.steps.isNotEmpty()) {
+                                    AutonomousStepsTimeline(
+                                        steps = msg.steps,
+                                        isLightSurface = false
                                     )
-                                )
+                                    if (msg.text.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                    }
+                                }
+
+                                if (msg.text.isNotBlank()) {
+                                    FormattedMessageText(
+                                        text = msg.text,
+                                        textColor = TextPrimary,
+                                        accentColor = if (isErr) RoseDanger else CyanPrimary,
+                                        isLightSurface = false,
+                                        fontSize = 14.sp,
+                                        lineHeight = 20.sp
+                                    )
+                                } else if (msg.isStreaming) {
+                                    Text(
+                                        text = "Working through steps...",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                        color = TextSecondary
+                                    )
+                                }
 
                                 if (isErr) {
                                     Spacer(modifier = Modifier.height(10.dp))
@@ -1025,8 +1050,13 @@ fun DashboardScreen(
                                         verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         msg.actionsExecuted.forEach { act ->
+                                            val cleanAct = act
+                                                .replace(Regex("[\\r\\n]+"), " ")
+                                                .trim()
+                                                .let { if (it.length > 48) it.take(45) + "…" else it }
                                             Box(
                                                 modifier = Modifier
+                                                    .widthIn(max = 220.dp)
                                                     .clip(RoundedCornerShape(8.dp))
                                                     .background(EmeraldSuccess.copy(alpha = 0.12f))
                                                     .border(1.dp, EmeraldSuccess.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
@@ -1041,7 +1071,9 @@ fun DashboardScreen(
                                                     )
                                                     Spacer(modifier = Modifier.width(4.dp))
                                                     Text(
-                                                        text = act,
+                                                        text = cleanAct,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
                                                         style = MaterialTheme.typography.bodySmall.copy(
                                                             fontSize = 11.sp,
                                                             fontWeight = FontWeight.Medium,
@@ -1054,8 +1086,8 @@ fun DashboardScreen(
                                     }
                                 }
 
-                                // Interactive On-Screen Buttons & Modals Widget
-                                if (msg.detectedButtons.isNotEmpty()) {
+                                // Interactive On-Screen Buttons & Modals Widget (ONLY on latest message when AI awaits user action)
+                                if (isLatestAssistant && msg.isAwaitingConfirmation && msg.detectedButtons.isNotEmpty()) {
                                     Spacer(modifier = Modifier.height(12.dp))
                                     Column(
                                         modifier = Modifier
@@ -1157,8 +1189,41 @@ fun DashboardScreen(
                                     }
                                 }
 
-                                // Collapsible BTS Reasoning / Thought dropdown
-                                if (!msg.thought.isNullOrBlank()) {
+                                // Contextual AI follow-up chips (ONLY on latest AI message when AI actually asks for follow-up)
+                                if (isLatestAssistant && msg.followUpOptions.isNotEmpty()) {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        msg.followUpOptions.forEach { option ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(16.dp))
+                                                    .background(CyanPrimary.copy(alpha = 0.14f))
+                                                    .border(1.dp, CyanPrimary.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                                                    .clickable {
+                                                        viewModel.executeDirective(option, AutonomousLog.SOURCE_DIRECT)
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                                            ) {
+                                                Text(
+                                                    text = option,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    style = MaterialTheme.typography.bodySmall.copy(
+                                                        fontSize = 11.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = CyanPrimary
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Legacy single reasoning accordion (only for older saved messages with no steps timeline)
+                                if (msg.steps.isEmpty() && !msg.thought.isNullOrBlank()) {
                                     Spacer(modifier = Modifier.height(10.dp))
                                     Row(
                                         modifier = Modifier
