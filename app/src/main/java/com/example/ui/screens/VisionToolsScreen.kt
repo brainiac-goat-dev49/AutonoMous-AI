@@ -74,6 +74,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -92,8 +93,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.AutonomousApp
 import com.example.data.AutonomousLog
+import com.example.device.DeviceActionManager
 import com.example.device.InstalledAppInfo
 import com.example.ui.MainViewModel
 import com.example.ui.theme.AmberWarning
@@ -121,7 +126,18 @@ fun VisionToolsScreen(
 
     val bts by viewModel.btsDiagnostic.collectAsState()
     val isA11yActive by viewModel.isAccessibilityActive.collectAsState()
+    val accessibilityState by viewModel.accessibilityState.collectAsState()
     val activePkg by viewModel.activePackage.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshBts()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val screenSummary by viewModel.activeScreenSummary.collectAsState()
     val contacts by viewModel.searchedContacts.collectAsState()
     val isRecording by viewModel.isRecording.collectAsState()
@@ -362,7 +378,11 @@ fun VisionToolsScreen(
                         shape = RoundedCornerShape(6.dp)
                     ) {
                         Text(
-                            text = if (isA11yActive) "ACCESSIBILITY ACTIVE" else "PERMISSION NEEDED",
+                            text = when (accessibilityState) {
+                                DeviceActionManager.AccessibilityState.ACTIVE -> "ACCESSIBILITY ACTIVE"
+                                DeviceActionManager.AccessibilityState.ENABLED_RECONNECTING -> "REBIND NEEDED"
+                                DeviceActionManager.AccessibilityState.DISABLED -> "PERMISSION NEEDED"
+                            },
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
                             color = if (isA11yActive) EmeraldSuccess else AmberWarning,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -373,17 +393,33 @@ fun VisionToolsScreen(
                 if (!isA11yActive) {
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "Enable the AutonoMous AI Accessibility Service in Settings to empower the AI to type into apps, tap buttons, and navigate the UI automatically.",
+                        text = if (accessibilityState == DeviceActionManager.AccessibilityState.ENABLED_RECONNECTING) {
+                            "Accessibility is toggled ON in Android Settings, but unbound after an app update. Tap 'Open Accessibility' to toggle Off -> On, or check 'App Info' -> ⋮ -> Allow restricted settings."
+                        } else {
+                            "Enable AutonoMous AI Accessibility Service in Settings. If the switch is disabled or says 'Not allowed' after an APK update, tap 'App Info' -> ⋮ (top-right) -> Allow restricted settings."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = { viewModel.openAccessibilitySettings() },
-                        colors = ButtonDefaults.buttonColors(containerColor = AmberWarning, contentColor = DarkBackground),
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Enable Accessibility Service in Settings", fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = { viewModel.openAccessibilitySettings() },
+                            colors = ButtonDefaults.buttonColors(containerColor = AmberWarning, contentColor = DarkBackground),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Open Accessibility", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.openAppInfoSettings() },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = CyanPrimary),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("App Info (Restricted)", fontSize = 11.5.sp)
+                        }
                     }
                 } else {
                     Spacer(modifier = Modifier.height(10.dp))

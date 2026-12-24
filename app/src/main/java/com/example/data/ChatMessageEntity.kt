@@ -19,5 +19,6 @@ data class ChatMessageEntity(
     val isError: Boolean = false,
     val retryPrompt: String? = null,
     val stepsJson: String = "[]",
-    val followUpOptionsJson: String = "[]"
+    val followUpOptionsJson: String = "[]",
+    val timelineBlocksJson: String = "[]"
 )

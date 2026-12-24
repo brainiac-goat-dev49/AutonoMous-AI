@@ -27,6 +27,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Accessibility
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
@@ -65,6 +66,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -83,8 +85,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.AutonomousApp
+import com.example.device.DeviceActionManager
 import com.example.data.PreferencesManager
+import com.example.service.OverlayDisplayMode
 import com.example.ui.MainViewModel
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanPrimary
@@ -140,7 +147,22 @@ fun SettingsScreen(
     val ttsStatusMessage by tts.lastStatusMessage.collectAsState()
     val ttsStatusSuccess by tts.lastStatusSuccess.collectAsState()
 
-    val hasOverlayPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+    var hasOverlayPermission by remember {
+        mutableStateOf(Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context))
+    }
+    val accessibilityState by viewModel.accessibilityState.collectAsState()
+    val overlayDisplayMode by viewModel.overlayDisplayMode.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasOverlayPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+                viewModel.refreshBts()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Column(
         modifier = modifier
@@ -738,15 +760,15 @@ fun SettingsScreen(
 
                 Text(
                     text = if (hasOverlayPermission)
-                        "Overlay permission active. AutonoMous AI can project a floating holographic HUD over any active app on your phone."
+                        "Overlay permission active. Drag the floating bubble to either screen edge to toggle the HUD, or add the \"AI HUD Bubble\" tile in system Quick Settings."
                     else
-                        "Overlay permission is required so AutonoMous AI can overlay your phone screenview upon hotword wakecall.",
+                        "Overlay permission is required so AutonoMous AI can show the floating bubble and HUD over any app.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
 
+                Spacer(modifier = Modifier.height(10.dp))
                 if (!hasOverlayPermission) {
-                    Spacer(modifier = Modifier.height(10.dp))
                     Button(
                         onClick = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -766,6 +788,113 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Grant Screen Overlay Permission", fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    val isBubbleVisible = overlayDisplayMode != OverlayDisplayMode.HIDDEN
+                    Button(
+                        onClick = { viewModel.toggleFloatingBubble(context) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isBubbleVisible) DarkSurfaceHighlight else CyanPrimary,
+                            contentColor = if (isBubbleVisible) RoseDanger else DarkBackground
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (isBubbleVisible) "Hide Floating Bubble" else "Launch Floating Bubble",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        // 3b. Accessibility & Post-Update Restricted Settings Card
+        val isA11yActive = accessibilityState == DeviceActionManager.AccessibilityState.ACTIVE
+        val isA11yReconnecting = accessibilityState == DeviceActionManager.AccessibilityState.ENABLED_RECONNECTING
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = DarkSurface),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, if (isA11yActive) DarkBorder else AmberWarning)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Accessibility,
+                            contentDescription = null,
+                            tint = if (isA11yActive) EmeraldSuccess else AmberWarning,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Accessibility & Screen Control",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = TextPrimary
+                        )
+                    }
+
+                    Icon(
+                        imageVector = if (isA11yActive) Icons.Default.CheckCircle else Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = if (isA11yActive) EmeraldSuccess else AmberWarning,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Text(
+                    text = when (accessibilityState) {
+                        DeviceActionManager.AccessibilityState.ACTIVE ->
+                            "Accessibility service is bound and active for tapping, typing, screenshots, and screen lock."
+                        DeviceActionManager.AccessibilityState.ENABLED_RECONNECTING ->
+                            "Android still shows Accessibility ON in Settings, but it is unbound after an app update. Tap 'Open Accessibility' to toggle it Off -> On (or tap 'App Info' -> ⋮ -> Allow restricted settings)."
+                        DeviceActionManager.AccessibilityState.DISABLED ->
+                            "Required for on-screen automation and screen inspection. If the switch is greyed out or says 'Not allowed' after an APK update, tap 'App Info' -> ⋮ (top-right) -> Allow restricted settings first."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+
+                if (!isA11yActive) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { viewModel.openAccessibilitySettings() },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AmberWarning,
+                                contentColor = DarkBackground
+                            ),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = if (isA11yReconnecting) "Reconnect A11y" else "Open Accessibility",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.openAppInfoSettings() },
+                            border = BorderStroke(1.dp, CyanPrimary.copy(alpha = 0.6f)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "App Info (Restricted)",
+                                color = CyanPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.sp
+                            )
+                        }
                     }
                 }
             }

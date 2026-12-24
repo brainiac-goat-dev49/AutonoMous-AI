@@ -50,6 +50,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AutonomousStep
+import com.example.data.TimelineBlock
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.DarkBackground
@@ -60,6 +61,101 @@ import com.example.ui.theme.PurpleAccent
 import com.example.ui.theme.RoseDanger
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+
+/**
+ * Renders chronological interleaved blocks for an autonomous turn:
+ * individual step accordions, AI in-between commentary, and a distinct Final Summary.
+ */
+@Composable
+fun ChronologicalTimelineBlocks(
+    blocks: List<TimelineBlock>,
+    textColor: Color,
+    accentColor: Color,
+    isLightSurface: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    if (blocks.isEmpty()) return
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        blocks.forEach { block ->
+            when (block.kind) {
+                TimelineBlock.KIND_STEP -> {
+                    block.step?.let { step ->
+                        AutonomousStepAccordionItem(
+                            step = step,
+                            isLightSurface = isLightSurface
+                        )
+                    }
+                }
+                TimelineBlock.KIND_TEXT -> {
+                    if (block.text.isNotBlank()) {
+                        FormattedMessageText(
+                            text = block.text,
+                            textColor = textColor,
+                            accentColor = accentColor,
+                            isLightSurface = isLightSurface,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp
+                        )
+                    }
+                }
+                TimelineBlock.KIND_SUMMARY -> {
+                    if (block.text.isNotBlank()) {
+                        val summaryBg = if (isLightSurface) {
+                            Color(0xFFEEF2FF).copy(alpha = 0.72f)
+                        } else {
+                            CyanPrimary.copy(alpha = 0.08f)
+                        }
+                        val summaryBorder = if (isLightSurface) {
+                            accentColor.copy(alpha = 0.28f)
+                        } else {
+                            CyanPrimary.copy(alpha = 0.32f)
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(summaryBg)
+                                .border(0.9.dp, summaryBorder, RoundedCornerShape(12.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "FINAL SUMMARY",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        letterSpacing = 0.8.sp
+                                    ),
+                                    color = accentColor
+                                )
+                            }
+                            FormattedMessageText(
+                                text = block.text,
+                                textColor = textColor,
+                                accentColor = accentColor,
+                                isLightSurface = isLightSurface,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /**
  * Renders an AI turn's live multi-step autonomous timeline as individual

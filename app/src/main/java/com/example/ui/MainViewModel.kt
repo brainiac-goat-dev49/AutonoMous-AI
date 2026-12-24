@@ -21,6 +21,8 @@ import com.example.device.SpeechRecognitionHelper
 import com.example.service.AutonomousAccessibilityService
 import com.example.service.AutonomousBackgroundService
 import com.example.service.AutonomousOverlayService
+import com.example.service.OverlayDisplayMode
+import com.example.service.OverlayHudStateCoordinator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -93,14 +95,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isAccessibilityActive = MutableStateFlow(deviceActionManager.isAccessibilityEnabled())
     val isAccessibilityActive: StateFlow<Boolean> = _isAccessibilityActive.asStateFlow()
 
+    private val _accessibilityState = MutableStateFlow(deviceActionManager.getAccessibilityState())
+    val accessibilityState: StateFlow<com.example.device.DeviceActionManager.AccessibilityState> = _accessibilityState.asStateFlow()
+
     val activePackage: StateFlow<String> = AutonomousAccessibilityService.currentActivePackage
     val activeScreenSummary: StateFlow<String> = AutonomousAccessibilityService.lastScreenSummary
+    val overlayDisplayMode: StateFlow<OverlayDisplayMode> = OverlayHudStateCoordinator.displayMode
 
     private var interactiveSpeechHelper: SpeechRecognitionHelper? = null
 
     init {
         startTelemetryPolling()
         initInteractiveSpeech()
+        viewModelScope.launch {
+            AutonomousAccessibilityService.isConnected.collect {
+                _isAccessibilityActive.value = deviceActionManager.isAccessibilityEnabled()
+                _accessibilityState.value = deviceActionManager.getAccessibilityState()
+            }
+        }
     }
 
     private fun startTelemetryPolling() {
@@ -109,6 +121,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _telemetry.value = deviceActionManager.getTelemetry()
                 _btsDiagnostic.value = deviceActionManager.getBtsDiagnostic()
                 _isAccessibilityActive.value = deviceActionManager.isAccessibilityEnabled()
+                _accessibilityState.value = deviceActionManager.getAccessibilityState()
                 delay(2500)
             }
         }
@@ -140,6 +153,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _btsDiagnostic.value = deviceActionManager.getBtsDiagnostic()
             _isAccessibilityActive.value = deviceActionManager.isAccessibilityEnabled()
+            _accessibilityState.value = deviceActionManager.getAccessibilityState()
         }
     }
 
@@ -155,6 +169,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openAccessibilitySettings() {
         deviceActionManager.openAccessibilitySettings()
+    }
+
+    fun openAppInfoSettings() {
+        deviceActionManager.openAppInfoSettings()
     }
 
     fun openSystemSettings(type: String) {
@@ -332,6 +350,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startOverlayHud(context: Context) = triggerScreenOverlay(context)
+
+    fun showFloatingBubble(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                android.net.Uri.parse("package:${context.packageName}")
+            ).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            context.startActivity(intent)
+            return
+        }
+        AutonomousOverlayService.showBubble(context)
+    }
+
+    fun toggleFloatingBubble(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
+            showFloatingBubble(context)
+            return
+        }
+        if (OverlayHudStateCoordinator.displayMode.value == OverlayDisplayMode.HIDDEN) {
+            AutonomousOverlayService.showBubble(context)
+        } else {
+            AutonomousOverlayService.hideCompletely(context)
+        }
+    }
 
     fun toggleScreenRecording() {
         screenRecorderManager.toggleRecording()

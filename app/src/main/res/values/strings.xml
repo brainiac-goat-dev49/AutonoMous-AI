@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">AutonoMous AI</string>
     <string name="accessibility_service_description">AutonoMous AI Accessibility Service enables executive screen interaction, UI element recognition, and automated navigation.</string>
+    <string name="qs_tile_hud_label">AI HUD Bubble</string>
 </resources>

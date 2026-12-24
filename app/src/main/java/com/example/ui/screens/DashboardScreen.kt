@@ -110,6 +110,7 @@ import com.example.data.HudChatMessage
 import com.example.ui.MainViewModel
 import com.example.ui.components.AutonomousStepsTimeline
 import com.example.ui.components.ChatHistorySidebar
+import com.example.ui.components.ChronologicalTimelineBlocks
 import com.example.ui.components.CoreOrbVisualizer
 import com.example.ui.components.FormattedMessageText
 import com.example.ui.components.SoundWaveVisualizer
@@ -999,31 +1000,40 @@ fun DashboardScreen(
 
                                 Spacer(modifier = Modifier.height(8.dp))
 
-                                if (msg.steps.isNotEmpty()) {
-                                    AutonomousStepsTimeline(
-                                        steps = msg.steps,
-                                        isLightSurface = false
-                                    )
-                                    if (msg.text.isNotBlank()) {
-                                        Spacer(modifier = Modifier.height(10.dp))
-                                    }
-                                }
-
-                                if (msg.text.isNotBlank()) {
-                                    FormattedMessageText(
-                                        text = msg.text,
+                                if (msg.timelineBlocks.isNotEmpty()) {
+                                    ChronologicalTimelineBlocks(
+                                        blocks = msg.timelineBlocks,
                                         textColor = TextPrimary,
                                         accentColor = if (isErr) RoseDanger else CyanPrimary,
-                                        isLightSurface = false,
-                                        fontSize = 14.sp,
-                                        lineHeight = 20.sp
+                                        isLightSurface = false
                                     )
-                                } else if (msg.isStreaming) {
-                                    Text(
-                                        text = "Working through steps...",
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                                        color = TextSecondary
-                                    )
+                                } else {
+                                    if (msg.steps.isNotEmpty()) {
+                                        AutonomousStepsTimeline(
+                                            steps = msg.steps,
+                                            isLightSurface = false
+                                        )
+                                        if (msg.text.isNotBlank()) {
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                        }
+                                    }
+
+                                    if (msg.text.isNotBlank()) {
+                                        FormattedMessageText(
+                                            text = msg.text,
+                                            textColor = TextPrimary,
+                                            accentColor = if (isErr) RoseDanger else CyanPrimary,
+                                            isLightSurface = false,
+                                            fontSize = 14.sp,
+                                            lineHeight = 20.sp
+                                        )
+                                    } else if (msg.isStreaming) {
+                                        Text(
+                                            text = "Working through steps...",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                            color = TextSecondary
+                                        )
+                                    }
                                 }
 
                                 if (isErr) {

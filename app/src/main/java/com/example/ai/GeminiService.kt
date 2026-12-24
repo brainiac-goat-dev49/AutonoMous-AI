@@ -433,6 +433,7 @@ class GeminiService {
         }
         val candidateModels = (listOf(primaryModel) + defaultModels).distinct()
 
+        val shouldSearch = shouldEnableSearchGrounding(prompt, isThinkingMode, bitmap, attachmentBytes)
         val errorsByModel = mutableListOf<String>()
         var lastError = "No response received from Gemini API."
         for (m in candidateModels) {
@@ -443,7 +444,7 @@ class GeminiService {
                 deviceContext = deviceContext,
                 isThinkingMode = isThinkingMode,
                 bitmap = bitmap,
-                enableSearchGrounding = attachmentBytes == null,
+                enableSearchGrounding = shouldSearch,
                 customEndpoint = customEndpoint,
                 attachmentBytes = attachmentBytes,
                 attachmentMimeType = attachmentMimeType
@@ -461,26 +462,32 @@ class GeminiService {
                 }
             }
 
-            // Quick retry without search grounding (some models reject googleSearch tool)
-            val (retryResult, retryErr) = tryCallGeminiModel(
-                model = m,
-                apiKey = effectiveApiKey,
-                prompt = prompt,
-                deviceContext = deviceContext,
-                isThinkingMode = isThinkingMode,
-                bitmap = bitmap,
-                enableSearchGrounding = false,
-                customEndpoint = customEndpoint,
-                attachmentBytes = attachmentBytes,
-                attachmentMimeType = attachmentMimeType
-            )
+            if (shouldSearch) {
+                // Quick retry without search grounding (some models reject googleSearch tool)
+                val (retryResult, retryErr) = tryCallGeminiModel(
+                    model = m,
+                    apiKey = effectiveApiKey,
+                    prompt = prompt,
+                    deviceContext = deviceContext,
+                    isThinkingMode = isThinkingMode,
+                    bitmap = bitmap,
+                    enableSearchGrounding = false,
+                    customEndpoint = customEndpoint,
+                    attachmentBytes = attachmentBytes,
+                    attachmentMimeType = attachmentMimeType
+                )
 
-            if (retryResult != null) {
-                return@withContext retryResult
+                if (retryResult != null) {
+                    return@withContext retryResult
+                }
+                val modelErr = retryErr ?: firstErr ?: "Unknown error"
+                lastError = modelErr
+                errorsByModel.add("$m: $modelErr")
+            } else {
+                val modelErr = firstErr ?: "Unknown error"
+                lastError = modelErr
+                errorsByModel.add("$m: $modelErr")
             }
-            val modelErr = retryErr ?: firstErr ?: "Unknown error"
-            lastError = modelErr
-            errorsByModel.add("$m: $modelErr")
         }
 
         val summary = if (errorsByModel.isNotEmpty()) {
@@ -497,6 +504,30 @@ class GeminiService {
             isGoalCompleted = true,
             isError = true
         )
+    }
+
+    /**
+     * Skip attaching Google Search grounding tool on local UI automation / continuation steps
+     * so device-control calls execute rapidly without search-tool roundtrip latency.
+     */
+    private fun shouldEnableSearchGrounding(
+        prompt: String,
+        isThinkingMode: Boolean,
+        bitmap: Bitmap?,
+        attachmentBytes: ByteArray?
+    ): Boolean {
+        if (attachmentBytes != null) return false
+        val p = prompt.lowercase()
+        if (p.contains("original user goal:") && bitmap != null) return false
+        val deviceControlSignals = listOf(
+            "whatsapp", "call ", "dial ", "block ", "end call", "timer", "alarm",
+            "flashlight", "torch", "volume", "scroll", "tap ", "click ", "open ",
+            "replying to", "my input", "draft", "inspect", "screen", "lock"
+        )
+        if (deviceControlSignals.any { p.contains(it) }) {
+            return isThinkingMode && (p.contains("search") || p.contains("latest") || p.contains("news") || p.contains("price"))
+        }
+        return true
     }
 
     private fun tryCallGeminiModel(
@@ -536,27 +567,32 @@ class GeminiService {
                        - If the user asks a QUESTION, asks you to INSPECT/READ/DESCRIBE/ANALYZE the screen, identify buttons, explain something, translate, do math, or chat (e.g., "inspect my screen and tell me what you see", "what buttons are here?", "how does X work?", "solve this equation"), return "actions": [] and "isGoalCompleted": true! Do NOT open apps, do NOT search YouTube/Play Store/Web, do NOT change volume/settings, and do NOT take extra screenshots when the screenshot is already provided.
                        - ONLY emit device actions when the user EXPLICITLY asks you to PERFORM a task/action on the device (open, launch, tap, click, type, search, call, message, set alarm/timer, turn on/off, scroll, lock, etc.).
                        - NEVER put explanatory text or a response sentence inside any search query parameter (YOUTUBE_SEARCH, PLAY_STORE_SEARCH, WEB_SEARCH, MAPS_SEARCH).
-                    1. Break complex multi-step action requests into a sequential workflow. Execute the immediate step(s) you can do RIGHT NOW, and set "isGoalCompleted": false whenever MORE steps remain after the screen changes, an app opens, or a call finishes!
+                    1. FAST BATCHED EXECUTION: Group deterministic sequential actions into ONE turn whenever safe (e.g., [ACCESSIBILITY_CLICK, WAIT_FOR_TEXT] or [CALL_CONTACT, WAIT_FOR_CALL_END]) to minimize roundtrips and stay fast! Only set "isGoalCompleted": false when you genuinely need to inspect a new screen after an app opens, a quoted message expands, or a call finishes. Keep the user advisory brief during multi-step screen automation (recommend they avoid touching the screen while you work).
                     2. WAIT FOR EVENTS PROPERLY:
                        - If the user says "call X, after I'm done with the call, do Y": emit CALL_CONTACT for X, then WAIT_FOR_CALL_END, and set "isGoalCompleted": false so you continue with Y right after the call ends!
-                       - After APP_LAUNCH, emit WAIT (seconds: 2) or WAIT_FOR_APP before clicking inside that app.
+                       - After APP_LAUNCH, emit a concise WAIT (seconds: 1) or WAIT_FOR_APP before clicking inside that app.
                        - When waiting for a specific post/button/chat to load, use WAIT_FOR_TEXT.
-                    3. MULTI-STEP MESSAGING & SOCIAL APPS:
-                       - For WhatsApp: use SEND_WHATSAPP (contact, message) which resolves the contact and opens WhatsApp prefilled, then set "isGoalCompleted": false so on the next step you see the screen and click "Send" via ACCESSIBILITY_CLICK!
-                       - For Facebook/Instagram/other apps: APP_LAUNCH, WAIT, look at the Clickable Elements & Visible Texts (with @(x,y) coordinates), tap the notification/tab, find the matching post (e.g. friend's birthday), scroll if needed, tap Comment/Reply, use TYPE_AND_SUBMIT to type and submit the comment.
-                    4. REAL CLOCK ALARMS vs TIMERS:
-                       - For a specific clock time like "5:00 this evening" or "7:30 AM", ALWAYS use SET_ALARM (hour: 0-23, minute: 0-59, label: string). Example: 5:00 PM -> hour: 17, minute: 0.
-                       - For a countdown like "in 10 minutes", use SET_TIMER (minutes: int, label: string).
+                    3. MESSAGING, QUOTED "REPLYING TO" & DRAFT CONTINUATION SAFETY (CRITICAL):
+                       - If the user is in a chat/group and asks you to read or click the quoted/"Replying to" message to answer questions or continue their draft:
+                         a) Check `Clickable Containers / Quoted Banners` and `Visible Texts` for the quoted reply preview above the input box, tap it via ACCESSIBILITY_CLICK (or TAP_COORDINATES @(x,y)), and set "isGoalCompleted": false so you read the opened question/passage before answering!
+                         b) Check `Editable Input Fields` for `ALREADY CONTAINS DRAFT: "..."`. When continuing an existing draft, ALWAYS pass `"append": true` in ACCESSIBILITY_TYPE (with ONLY the new continuation text) so you NEVER overwrite or lose what the user already wrote!
+                         c) NEVER tap "Send" or emit SUBMIT_INPUT / TYPE_AND_SUBMIT when finishing/continuing a draft UNLESS the user EXPLICITLY said "send it"! Leave the filled text in the input field so the user can review and confirm.
+                       - For starting a brand-new WhatsApp message: use SEND_WHATSAPP (contact, message) then set "isGoalCompleted": false to click Send only if the user explicitly asked to send.
+                       - For Facebook/Instagram/other apps: APP_LAUNCH, WAIT_FOR_APP, inspect elements with @(x,y) coordinates, tap target, scroll if needed, use TYPE_AND_SUBMIT only when explicitly told to post/comment.
+                    4. REAL CLOCK ALARMS vs SECONDS-ACCURATE TIMERS (HONESTY RULE):
+                       - For a specific clock time like "5:00 this evening", use SET_ALARM (hour: 0-23, minute: 0-59, label: string).
+                       - For a countdown like "30 seconds" or "10 minutes", use SET_TIMER with exact `seconds` (e.g. `{ "type": "SET_TIMER", "seconds": 30, "label": "Timer" }`) and/or `minutes`.
+                       - NEVER lie or say a timer was set to 30 seconds if you see the Clock UI showing 5:00 or default minutes! If the Clock app opens visibly without matching the requested duration, use ACCESSIBILITY_CLICK / TAP_COORDINATES to select Seconds or adjust the keypad/controls and start it honestly, or tell the user clearly.
                     5. To turn off / lock the screen, use LOCK_SCREEN as the FINAL action only after all earlier steps succeeded.
                     6. Check 'Music Playing' before pausing/resuming media, and check 'Call State' honestly.
-                    7. Never pretend a step is done when it still needs another screen interaction — keep "isGoalCompleted": false until ALL parts of the user's request are actually completed.
-                    8. When a screen button needs tapping and you see its exact coordinates @(x,y), prefer ACCESSIBILITY_CLICK with target (or TAP_COORDINATES with x and y if text is ambiguous).
-                    9. In your THOUGHT and `stepTitle`, describe what you are actually observing/doing right now (e.g., "Checking WhatsApp chat list", "Waiting for Sarah's call to end", "Opening alarm settings"). Never write generic filler like "Formulating plan".
+                    7. Never pretend a step is done when it failed or still needs another screen interaction — keep "isGoalCompleted": false until ALL parts are verified completed.
+                    8. When tapping an element, prefer ACCESSIBILITY_CLICK with both `target` AND `x`/`y` coordinates from the screen tree when available so clicks hit reliably.
+                    9. In your THOUGHT and `stepTitle`, describe what you are actually observing/doing right now (e.g., "Opening quoted message", "Appending continuation draft", "Setting 30s timer"). Never write generic filler like "Formulating plan".
                     10. AUTONOMOUS CONTROL & ASKING THE USER:
                         - Use `OBSERVE_SCREEN` when you want a fresh screenshot & screen tree after a transition without performing a click yet.
-                        - When an action is risky, ambiguous, missing information (e.g., which contact or message text), or requires user approval, emit `ASK_USER` with `question` and concise `options` (2–4 short replies), and set `isGoalCompleted: true`, `needsUserInput: true`.
+                        - When an action is risky, ambiguous, missing information, or requires user approval, emit `ASK_USER` with `question` and concise `options` (2–4 short replies), and set `isGoalCompleted: true`, `needsUserInput: true`.
                         - Set `followUpOptions` ONLY when you genuinely need the user to choose or confirm a next step; otherwise leave `followUpOptions: []`.
-                    11. Always write real, natural commentary in your reply text before <<<ACTIONS explaining what you're doing or what you observed. When `isGoalCompleted: true`, write a helpful, specific summary of what you actually accomplished or saw (never output generic filler like "Directive executed successfully", "Directive completed", "Done.", or "Working on it...").
+                    11. INTERLEAVED UPDATES & FINAL SUMMARY: Write brief, natural commentary BEFORE `<<<ACTIONS` at each step explaining what you see and did (it appears chronologically between step accordions!). When `isGoalCompleted: true`, write a clear, accurate summary of everything you actually completed and observed (never generic filler like "Directive executed successfully" or "Done.").
                     
                     CRITICAL ACTION FORMAT:
                     Wrap your JSON actions block between <<<ACTIONS and ACTIONS>>> tags:
@@ -589,7 +625,7 @@ class GeminiService {
                     - SEND_WHATSAPP (contact: string, message: string) — opens WhatsApp chat prefilled
                     - SEND_SMS (phone: string, message: string)
                     - SET_ALARM (hour: int, minute: int, label: string?) — 24-hour clock alarm (e.g. 5 PM = 17, 0)
-                    - SET_TIMER (minutes: int, label: string)
+                    - SET_TIMER (seconds: int?, minutes: int?, label: string?) — sets exact duration (always pass seconds for sub-minute timers like 30s!)
                     - WEB_SEARCH (query: string)
                     - YOUTUBE_SEARCH (query: string)
                     - MAPS_SEARCH (query: string)
@@ -598,8 +634,8 @@ class GeminiService {
                     - MEDIA_PAUSE | MEDIA_PLAY | MEDIA_PLAY_PAUSE | MEDIA_NEXT | MEDIA_PREVIOUS | MEDIA_STOP | CHECK_MUSIC_STATUS
                     - ACCESSIBILITY_CLICK (target: string, x: float?, y: float?)
                     - TAP_COORDINATES (x: float, y: float)
-                    - ACCESSIBILITY_TYPE (target: string?, text: string)
-                    - TYPE_AND_SUBMIT (target: string?, text: string)
+                    - ACCESSIBILITY_TYPE (target: string?, text: string, append: boolean?) — set append: true to continue an existing draft!
+                    - TYPE_AND_SUBMIT (target: string?, text: string, append: boolean?)
                     - FOCUS_INPUT (target: string?)
                     - SUBMIT_INPUT
                     - ACCESSIBILITY_CLEAR (target: string?)
@@ -613,7 +649,7 @@ class GeminiService {
                     - BTS_DIAGNOSTIC
                     - SYSTEM_SETTINGS (settingType: "wifi"|"bluetooth"|"display"|"sound"|"apps"|"battery"|"date"|"accessibility"|"general")
                     - NOTE (content: string)
-                    - SAVE_MEMORY (category: "Personal"|"Contacts"|"Preferences"|"Routines"|"Work", content: string) — saves an enduring fact about the user into their Memory Bank so you remember it in future chats (e.g., mom's name, home address, favorite music app, preferred tone)
+                    - SAVE_MEMORY (category: "Personal"|"Contacts"|"Preferences"|"Routines"|"Work", content: string)
                     - CLEAR_CLIPBOARD
                 """.trimIndent())
             }
@@ -1210,9 +1246,12 @@ class GeminiService {
                 thought = "Dispatched AlarmClock SET_ALARM offline."
             }
             actions.any { it.type == "SET_TIMER" } -> {
-                val min = actions.first { it.type == "SET_TIMER" }.params["minutes"] as? Int ?: 5
-                responseText = "Set a timer for $min minute(s)."
-                thought = "Dispatched AlarmClock timer for $min minutes."
+                val params = actions.first { it.type == "SET_TIMER" }.params
+                val totalSec = (params["seconds"] as? Number)?.toInt()
+                    ?: (((params["minutes"] as? Number)?.toInt() ?: 5) * 60)
+                val durLabel = if (totalSec < 60) "$totalSec second(s)" else if (totalSec % 60 == 0) "${totalSec / 60} minute(s)" else "${totalSec / 60}m ${totalSec % 60}s"
+                responseText = "Dispatched timer request for $durLabel."
+                thought = "Dispatched AlarmClock SET_TIMER ($totalSec seconds) offline."
             }
             actions.any { it.type == "NOTE" } -> {
                 responseText = "Saved note to your clipboard."
@@ -1670,9 +1709,12 @@ class GeminiService {
             }
         }
 
-        if (p.contains("timer for ") || p.contains("set timer") || p.contains("minute timer")) {
-            val minutes = Regex("(\\d+)\\s*(min|minute)").find(p)?.groupValues?.get(1)?.toIntOrNull() ?: 5
-            actions.add(AutonomousAction("SET_TIMER", mapOf("minutes" to minutes, "label" to "Autonomous AI Timer")))
+        if (p.contains("timer") || Regex("^\\d+\\s*(s|sec|secs|second|seconds|min|mins|minute|minutes)$").matches(p)) {
+            val sec = Regex("(\\d+)\\s*(?:s|sec|secs|second|seconds)(?:\\b|\$)").find(p)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val min = Regex("(\\d+)\\s*(?:m|min|mins|minute|minutes)(?:\\b|\$)").find(p)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val hr = Regex("(\\d+)\\s*(?:h|hr|hrs|hour|hours)(?:\\b|\$)").find(p)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val totalSec = (hr * 3600 + min * 60 + sec).takeIf { it > 0 } ?: 300
+            actions.add(AutonomousAction("SET_TIMER", mapOf("seconds" to totalSec, "label" to "Timer")))
         }
 
         if (p.contains("take note") || p.contains("note that") || p.contains("remember to") || p.startsWith("copy ")) {
@@ -1702,7 +1744,7 @@ class GeminiService {
                 bitmap
             }
 
-            val maxDim = 1024
+            val maxDim = 768
             val scaledBmp = if (softwareBmp.width > maxDim || softwareBmp.height > maxDim) {
                 val ratio = maxDim.toFloat() / maxOf(softwareBmp.width, softwareBmp.height)
                 val dstW = (softwareBmp.width * ratio).toInt().coerceAtLeast(1)
@@ -1713,7 +1755,7 @@ class GeminiService {
             }
 
             val outputStream = ByteArrayOutputStream()
-            scaledBmp.compress(Bitmap.CompressFormat.JPEG, 80, outputStream)
+            scaledBmp.compress(Bitmap.CompressFormat.JPEG, 68, outputStream)
             val result = Base64.encodeToString(outputStream.toByteArray(), Base64.NO_WRAP)
 
             if (scaledBmp != softwareBmp && scaledBmp != bitmap) {

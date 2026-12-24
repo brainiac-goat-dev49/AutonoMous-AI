@@ -27,6 +27,8 @@ class PreferencesManager(context: Context) {
         private const val KEY_TTS_ENGINE = "tts_engine"
         private const val KEY_GEMINI_VOICE = "gemini_voice"
         private const val KEY_ACTIVE_SESSION_ID = "active_session_id"
+        private const val KEY_BUBBLE_DOCKED_LEFT = "bubble_docked_left"
+        private const val KEY_BUBBLE_Y_PX = "bubble_y_px"
 
         const val DEFAULT_WAKE_WORD = "hey autonomous"
         const val DEFAULT_AI_NAME = "AutonoMous AI"
@@ -171,4 +173,12 @@ class PreferencesManager(context: Context) {
     var customApiEndpoint: String
         get() = prefs.getString(KEY_CUSTOM_API_ENDPOINT, "") ?: ""
         set(value) = prefs.edit().putString(KEY_CUSTOM_API_ENDPOINT, value).apply()
+
+    var bubbleDockedLeft: Boolean
+        get() = prefs.getBoolean(KEY_BUBBLE_DOCKED_LEFT, false)
+        set(value) = prefs.edit().putBoolean(KEY_BUBBLE_DOCKED_LEFT, value).apply()
+
+    var bubbleYOffsetPx: Int
+        get() = prefs.getInt(KEY_BUBBLE_Y_PX, 280)
+        set(value) = prefs.edit().putInt(KEY_BUBBLE_Y_PX, value).apply()
 }

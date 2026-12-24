@@ -16,12 +16,15 @@ import com.example.data.HudChatMessage
 import com.example.data.MemoryEntry
 import com.example.data.PreferencesManager
 import com.example.data.ScheduledTask
+import com.example.data.TimelineBlock
 import com.example.device.DeviceActionManager
 import com.example.device.ScreenRecorderManager
 import com.example.device.TextToSpeechManager
 import com.example.receiver.ScheduleAlarmReceiver
 import com.example.service.AutonomousAccessibilityService
 import com.example.service.AutonomousOverlayService
+import com.example.service.OverlayDisplayMode
+import com.example.service.OverlayHudStateCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -298,12 +301,16 @@ class AutonomousCoreEngine(
 
         val liveMessageId = UUID.randomUUID().toString()
         val liveSteps = mutableListOf<AutonomousStep>()
+        val liveBlocks = mutableListOf<TimelineBlock>()
         val executedActionsLog = mutableListOf<String>()
         val accumulatedThoughts = mutableListOf<String>()
         val commentaryLines = mutableListOf<String>()
         var finalAiResult: AutonomousAIResult? = null
         var currentBitmap = bitmap
         var lastDetectedButtons = emptyList<DetectedButtonAction>()
+
+        // Clear previous mini-card dismissal since a fresh AI reply is starting
+        OverlayHudStateCoordinator.resetMiniCardDismissal()
 
         suspend fun publishLiveMessage(
             text: String,
@@ -335,7 +342,8 @@ class AutonomousCoreEngine(
                 retryPrompt = retryPrompt,
                 steps = liveSteps.toList(),
                 followUpOptions = followUpOptions,
-                isStreaming = isStreaming
+                isStreaming = isStreaming,
+                timelineBlocks = liveBlocks.toList()
             )
             // Update StateFlow immediately for instant UI feedback and persist in SQLite
             val currentList = _chatMessages.value
@@ -355,6 +363,26 @@ class AutonomousCoreEngine(
             } else {
                 liveSteps.add(step)
             }
+            val bIdx = liveBlocks.indexOfFirst { it.kind == TimelineBlock.KIND_STEP && it.step?.id == step.id }
+            if (bIdx >= 0) {
+                liveBlocks[bIdx] = liveBlocks[bIdx].copy(step = step)
+            } else {
+                liveBlocks.add(TimelineBlock(id = "step_${step.id}", kind = TimelineBlock.KIND_STEP, step = step))
+            }
+        }
+
+        fun appendCommentaryBlock(text: String, isSummary: Boolean = false) {
+            val trimmed = text.trim()
+            if (trimmed.isBlank() || isGenericFillerText(trimmed)) return
+            val targetKind = if (isSummary) TimelineBlock.KIND_SUMMARY else TimelineBlock.KIND_TEXT
+            val lastTextBlock = liveBlocks.lastOrNull { it.kind == TimelineBlock.KIND_TEXT || it.kind == TimelineBlock.KIND_SUMMARY }
+            if (lastTextBlock?.text == trimmed && lastTextBlock.kind == targetKind) return
+            liveBlocks.add(
+                TimelineBlock(
+                    kind = targetKind,
+                    text = trimmed
+                )
+            )
         }
 
         // Immediately insert the live streaming assistant card (no generic "Formulating plan" filler)
@@ -369,7 +397,7 @@ class AutonomousCoreEngine(
 
             val observeStep = AutonomousStep(
                 phase = AutonomousStep.PHASE_OBSERVE,
-                title = if (iteration == 1) "Checking screen & device state" else "Observing updated screen (step $iteration)",
+                title = if (iteration == 1) "Checking active screen (keep device idle)" else "Observing updated screen (step $iteration)",
                 status = AutonomousStep.STATUS_RUNNING
             )
             upsertStep(observeStep)
@@ -379,23 +407,38 @@ class AutonomousCoreEngine(
                 isStreaming = true
             )
 
-            // Silent screenshot capture for visual perception
-            if (currentBitmap == null && deviceActionManager.isAccessibilityEnabled()) {
-                currentBitmap = AutonomousAccessibilityService.getInstance()?.captureScreenBitmap()
+            val overlaySvc = AutonomousOverlayService.getInstance()
+            val shouldHideForCapture = overlaySvc != null &&
+                OverlayHudStateCoordinator.displayMode.value == OverlayDisplayMode.EXPANDED_HUD
+
+            var a11ySummary = "Accessibility Service: Disabled"
+            var detectedButtons = emptyList<DetectedButtonAction>()
+
+            try {
+                if (shouldHideForCapture) {
+                    OverlayHudStateCoordinator.setTemporarilyHiddenForPerception(true)
+                    overlaySvc?.setPerceptionHidden(true)
+                    delay(110)
+                }
+
+                // Silent screenshot capture for visual perception (with HUD hidden!)
+                if (currentBitmap == null && deviceActionManager.isAccessibilityEnabled()) {
+                    currentBitmap = AutonomousAccessibilityService.getInstance()?.captureScreenBitmap()
+                }
+
+                if (deviceActionManager.isAccessibilityEnabled()) {
+                    val a11y = AutonomousAccessibilityService.getInstance()
+                    a11ySummary = a11y?.getScreenSummary() ?: "Active Screen: Unknown"
+                    detectedButtons = a11y?.getInteractiveScreenButtons() ?: emptyList()
+                }
+            } finally {
+                if (shouldHideForCapture) {
+                    overlaySvc?.setPerceptionHidden(false)
+                    OverlayHudStateCoordinator.setTemporarilyHiddenForPerception(false)
+                }
             }
 
             val telemetry = deviceActionManager.getTelemetry()
-            val a11ySummary = if (deviceActionManager.isAccessibilityEnabled()) {
-                AutonomousAccessibilityService.getInstance()?.getScreenSummary() ?: "Active Screen: Unknown"
-            } else {
-                "Accessibility Service: Disabled"
-            }
-
-            val detectedButtons = if (deviceActionManager.isAccessibilityEnabled()) {
-                AutonomousAccessibilityService.getInstance()?.getInteractiveScreenButtons() ?: emptyList()
-            } else {
-                emptyList()
-            }
             if (detectedButtons.isNotEmpty()) {
                 lastDetectedButtons = detectedButtons
             }
@@ -519,15 +562,23 @@ class AutonomousCoreEngine(
                 )
             )
 
-            // Stream the AI's own progress text continuously across iterations (never overwrite with generic filler)
+            // Stream the AI's own progress text chronologically inside timelineBlocks!
             val cleanedStepText = aiResult.text.trim()
+            val isTerminalStep = !aiResult.isError &&
+                (aiResult.needsUserInput || aiResult.isGoalCompleted || aiResult.actionsToExecute.isEmpty())
+            val isSummaryTurn = isTerminalStep && (executedActionsLog.isNotEmpty() || iteration > 1)
             if (cleanedStepText.isNotBlank() &&
                 !isGenericFillerText(cleanedStepText) &&
                 cleanedStepText != commentaryLines.lastOrNull()
             ) {
                 commentaryLines.add(cleanedStepText)
+                appendCommentaryBlock(cleanedStepText, isSummary = isSummaryTurn)
             }
-            _currentStatusMessage.value = aiTitle
+            _currentStatusMessage.value = if (!isTerminalStep && aiResult.actionsToExecute.isNotEmpty()) {
+                "$aiTitle • Keep screen idle while running"
+            } else {
+                aiTitle
+            }
             publishLiveMessage(
                 text = commentaryLines.joinToString("\n\n"),
                 isStreaming = !aiResult.isGoalCompleted && aiResult.actionsToExecute.isNotEmpty(),
@@ -689,7 +740,7 @@ class AutonomousCoreEngine(
                                 ?: action.params["text"] as? String ?: ""
                             val res = deviceActionManager.openWhatsAppMessage(contact, message)
                             executedActionsLog.add(res)
-                            delay(1800)
+                            delay(900)
                         }
                         "SCREEN_RECORD_START", "START_RECORDING", "RECORD_SCREEN" -> {
                             val started = screenRecorderManager.startScreenRecording()
@@ -820,34 +871,47 @@ class AutonomousCoreEngine(
                         "TYPE_AND_SUBMIT", "TYPE_SUBMIT", "WRITE_AND_SEND", "SEARCH_IN_APP" -> {
                             val target = action.params["target"] as? String
                             val text = action.params["text"] as? String ?: ""
-                            val res = deviceActionManager.typeAndSubmitScreenInput(target, text)
+                            val append = action.params["append"] as? Boolean ?: false
+                            val res = deviceActionManager.typeAndSubmitScreenInput(target, text, append)
                             executedActionsLog.add(res)
-                            delay(500)
+                            delay(280)
                         }
                         "FOCUS_INPUT", "ACTIVATE_INPUT", "CLICK_INPUT" -> {
                             val target = action.params["target"] as? String
                             val res = deviceActionManager.focusScreenInput(target)
                             executedActionsLog.add(res)
-                            delay(300)
+                            delay(180)
                         }
                         "SUBMIT_INPUT", "PRESS_ENTER", "PRESS_SEND", "PRESS_SEARCH", "SUBMIT" -> {
                             val res = deviceActionManager.submitOrSendScreenInput()
                             executedActionsLog.add(res)
-                            delay(400)
+                            delay(280)
                         }
-                        "ACCESSIBILITY_TYPE", "TYPE", "INPUT_TEXT", "WRITE_TEXT" -> {
+                        "ACCESSIBILITY_TYPE", "ACCESSIBILITY_APPEND", "TYPE", "INPUT_TEXT", "WRITE_TEXT" -> {
                             val target = action.params["target"] as? String
                             val text = action.params["text"] as? String ?: ""
-                            deviceActionManager.typeIntoScreenInput(target, text)
-                            val fieldDesc = if (target.isNullOrBlank()) "input" else "\"$target\""
-                            executedActionsLog.add("Typed \"$text\" into $fieldDesc")
-                            delay(400)
+                            val append = (action.params["append"] as? Boolean)
+                                ?: (actType == "ACCESSIBILITY_APPEND")
+                            val res = deviceActionManager.typeIntoScreenInput(target, text, append)
+                            executedActionsLog.add(res)
+                            delay(220)
                         }
                         "ACCESSIBILITY_CLICK", "CLICK", "TAP" -> {
                             val target = action.params["target"] as? String ?: ""
-                            deviceActionManager.clickScreenButton(target)
-                            executedActionsLog.add("Tapped \"$target\"")
-                            delay(500)
+                            val cx = (action.params["x"] as? Number)?.toFloat()
+                            val cy = (action.params["y"] as? Number)?.toFloat()
+                            val a11y = AutonomousAccessibilityService.getInstance()
+                            var outcome = if (target.isNotBlank()) {
+                                deviceActionManager.clickScreenButton(target)
+                            } else {
+                                "No target"
+                            }
+                            if (outcome.startsWith("Could not find", ignoreCase = true) && cx != null && cy != null && a11y != null) {
+                                a11y.clickCoordinates(cx, cy)
+                                outcome = "Tapped \"$target\" at (${cx.toInt()}, ${cy.toInt()})"
+                            }
+                            executedActionsLog.add(outcome)
+                            delay(280)
                         }
                         "ACCESSIBILITY_CLEAR", "CLEAR_INPUT" -> {
                             val target = action.params["target"] as? String
@@ -993,11 +1057,18 @@ class AutonomousCoreEngine(
                             delay(800)
                         }
                         "SET_TIMER", "TIMER" -> {
-                            val minutes = (action.params["minutes"] as? Number)?.toInt() ?: 5
+                            val sec = (action.params["seconds"] as? Number)?.toInt() ?: 0
+                            val min = (action.params["minutes"] as? Number)?.toInt() ?: 0
                             val label = action.params["label"] as? String ?: "Autonomous Task"
-                            val res = deviceActionManager.setAlarmOrTimer(minutes, label)
+                            val totalSec = when {
+                                sec > 0 && min > 0 -> min * 60 + sec
+                                sec > 0 -> sec
+                                min > 0 -> min * 60
+                                else -> 300
+                            }
+                            val res = deviceActionManager.setTimerDurationSeconds(totalSec, label)
                             executedActionsLog.add(res)
-                            delay(500)
+                            delay(350)
                         }
                         "NOTE", "TAKE_NOTE", "COPY_NOTE" -> {
                             val note = action.params["content"] as? String ?: ""
@@ -1074,13 +1145,15 @@ class AutonomousCoreEngine(
                 break
             }
 
-            // Allow newly opened apps / transitions to render before capturing the next screen state
-            delay(850)
+            // Allow newly opened apps / transitions to settle before capturing next screen state
+            delay(320)
         }
 
         val result = if (cancelRequested) {
+            val cancelMsg = "Stopped autonomous execution after ${executedActionsLog.size} completed action(s)."
+            appendCommentaryBlock(cancelMsg, isSummary = true)
             AutonomousAIResult(
-                text = "Stopped autonomous execution after ${executedActionsLog.size} completed action(s).",
+                text = cancelMsg,
                 thought = "Cancelled by user.",
                 isGoalCompleted = true
             )
@@ -1104,6 +1177,9 @@ class AutonomousCoreEngine(
                 }
                 accumulatedThoughts.isNotEmpty() -> accumulatedThoughts.last().trim()
                 else -> "Ready — no screen changes were needed."
+            }
+            if (liveBlocks.none { it.kind == TimelineBlock.KIND_TEXT || it.kind == TimelineBlock.KIND_SUMMARY }) {
+                appendCommentaryBlock(combinedText, isSummary = executedActionsLog.isNotEmpty())
             }
             base.copy(text = combinedText)
         }

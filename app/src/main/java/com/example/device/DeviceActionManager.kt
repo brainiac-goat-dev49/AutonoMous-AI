@@ -1,9 +1,11 @@
 package com.example.device
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.ActivityManager
 import android.app.SearchManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -17,6 +19,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
 import android.os.SystemClock
@@ -25,8 +28,10 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.AlarmClock
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.Log
 import android.view.KeyEvent
+import android.view.accessibility.AccessibilityManager
 import com.example.service.AutonomousAccessibilityService
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
@@ -651,21 +656,41 @@ class DeviceActionManager(private val context: Context) {
     }
 
     fun setAlarmOrTimer(minutesFromNow: Int, message: String): String {
+        return setTimerDurationSeconds(totalSeconds = (minutesFromNow.coerceAtLeast(1)) * 60, message = message)
+    }
+
+    fun setTimerDurationSeconds(totalSeconds: Int, message: String): String {
+        val safeSec = totalSeconds.coerceIn(1, 86_400)
+        val formattedDuration = when {
+            safeSec < 60 -> "$safeSec second(s)"
+            safeSec % 60 == 0 -> "${safeSec / 60} minute(s)"
+            else -> "${safeSec / 60}m ${safeSec % 60}s"
+        }
         return try {
             val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                putExtra(AlarmClock.EXTRA_LENGTH, (minutesFromNow.coerceAtLeast(1)) * 60)
+                putExtra(AlarmClock.EXTRA_LENGTH, safeSec)
                 putExtra(AlarmClock.EXTRA_MESSAGE, message)
                 putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (intent.resolveActivity(context.packageManager) != null) {
                 context.startActivity(intent)
-                "Set timer for $minutesFromNow minutes: $message"
+                "Dispatched timer for $formattedDuration ($message). Note: verify Clock UI if OEM ignores silent background start."
             } else {
-                "Timer request queued for $minutesFromNow minutes"
+                val uiIntent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                    putExtra(AlarmClock.EXTRA_LENGTH, safeSec)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, message)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (uiIntent.resolveActivity(context.packageManager) != null) {
+                    context.startActivity(uiIntent)
+                    "Opened Clock UI prefilled with $formattedDuration ($message) — verify or tap Start on screen."
+                } else {
+                    "No Clock app available to set timer for $formattedDuration."
+                }
             }
         } catch (e: Exception) {
-            "Failed to set system timer: ${e.message}"
+            "Failed to set timer for $formattedDuration: ${e.message}"
         }
     }
 
@@ -775,16 +800,93 @@ class DeviceActionManager(private val context: Context) {
         }
     }
 
+    enum class AccessibilityState {
+        ACTIVE,
+        ENABLED_RECONNECTING,
+        DISABLED
+    }
+
     // ACCESSIBILITY UI AUTOMATION
     fun isAccessibilityEnabled(): Boolean {
         return AutonomousAccessibilityService.isServiceRunning()
     }
 
-    fun openAccessibilitySettings() {
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    fun isAccessibilitySettingEnabled(): Boolean {
+        val expectedComponent = ComponentName(context, AutonomousAccessibilityService::class.java)
+        val fullName = expectedComponent.flattenToString()
+        val shortName = expectedComponent.flattenToShortString()
+
+        try {
+            val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            val enabledList = am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+            if (enabledList?.any {
+                    val si = it.resolveInfo?.serviceInfo
+                    si?.packageName == context.packageName &&
+                        si.name == AutonomousAccessibilityService::class.java.name
+                } == true
+            ) {
+                return true
+            }
+        } catch (_: Exception) {}
+
+        return try {
+            val enabledServices = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ) ?: return false
+            val splitter = TextUtils.SimpleStringSplitter(':')
+            splitter.setString(enabledServices)
+            while (splitter.hasNext()) {
+                val item = splitter.next()
+                if (item.equals(fullName, ignoreCase = true) ||
+                    item.equals(shortName, ignoreCase = true) ||
+                    item.endsWith("/${AutonomousAccessibilityService::class.java.name}", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
         }
-        context.startActivity(intent)
+    }
+
+    fun getAccessibilityState(): AccessibilityState = when {
+        AutonomousAccessibilityService.isServiceRunning() -> AccessibilityState.ACTIVE
+        isAccessibilitySettingEnabled() -> AccessibilityState.ENABLED_RECONNECTING
+        else -> AccessibilityState.DISABLED
+    }
+
+    fun openAccessibilitySettings() {
+        val componentStr = ComponentName(context, AutonomousAccessibilityService::class.java).flattenToString()
+        try {
+            val bundle = Bundle().apply {
+                putString(":settings:fragment_args_key", componentStr)
+            }
+            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                putExtra(":settings:fragment_args_key", componentStr)
+                putExtra(":settings:show_fragment_args", bundle)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            val fallback = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(fallback)
+        }
+    }
+
+    fun openAppInfoSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            Log.e(tag, "Failed to open App Info settings: ${e.message}")
+        }
     }
 
     fun openSystemSettings(type: String): String {
@@ -811,26 +913,30 @@ class DeviceActionManager(private val context: Context) {
         }
     }
 
-    fun typeIntoScreenInput(targetField: String?, textToType: String): String {
+    fun typeIntoScreenInput(targetField: String?, textToType: String, append: Boolean = false): String {
         val service = AutonomousAccessibilityService.getInstance()
             ?: return "Accessibility Service is not enabled. Please enable it in Settings to allow AI to type into apps."
 
-        val success = service.typeTextIntoInput(targetField, textToType, submitAfter = false)
+        val success = service.typeTextIntoInput(targetField, textToType, submitAfter = false, append = append)
         return if (success) {
-            vibrate(40)
-            "Successfully typed \"$textToType\" into ${targetField ?: "active input field"}."
+            vibrate(30)
+            if (append) {
+                "Appended continuation text into ${targetField ?: "active input field"} (not sent)."
+            } else {
+                "Typed \"$textToType\" into ${targetField ?: "active input field"}."
+            }
         } else {
             "Could not find matching editable input field on screen."
         }
     }
 
-    fun typeAndSubmitScreenInput(targetField: String?, textToType: String): String {
+    fun typeAndSubmitScreenInput(targetField: String?, textToType: String, append: Boolean = false): String {
         val service = AutonomousAccessibilityService.getInstance()
-            ?: return "Accessibility Service is not enabled. Please enable it in Settings to type into apps."
+            ?: return "Accessibility Service is not enabled. Please enable it in Settings to allow AI to type into apps."
 
-        val success = service.typeTextIntoInput(targetField, textToType, submitAfter = true)
+        val success = service.typeTextIntoInput(targetField, textToType, submitAfter = true, append = append)
         return if (success) {
-            vibrate(40)
+            vibrate(30)
             "Typed \"$textToType\" and triggered submit."
         } else {
             "Could not find editable field to type and submit."

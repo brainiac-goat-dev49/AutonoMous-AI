@@ -26,6 +26,20 @@ data class AutonomousStep(
     }
 }
 
+data class TimelineBlock(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val kind: String = KIND_STEP,
+    val step: AutonomousStep? = null,
+    val text: String = "",
+    val timestamp: Long = System.currentTimeMillis()
+) {
+    companion object {
+        const val KIND_STEP = "STEP"
+        const val KIND_TEXT = "TEXT"
+        const val KIND_SUMMARY = "SUMMARY"
+    }
+}
+
 data class HudChatMessage(
     val id: String = java.util.UUID.randomUUID().toString(),
     val isUser: Boolean,
@@ -41,7 +55,8 @@ data class HudChatMessage(
     val retryPrompt: String? = null,
     val steps: List<AutonomousStep> = emptyList(),
     val followUpOptions: List<String> = emptyList(),
-    val isStreaming: Boolean = false
+    val isStreaming: Boolean = false,
+    val timelineBlocks: List<TimelineBlock> = emptyList()
 )
 
 fun HudChatMessage.toEntity(): ChatMessageEntity {
@@ -72,6 +87,30 @@ fun HudChatMessage.toEntity(): ChatMessageEntity {
             }
         )
     }
+    val blocksArr = JSONArray()
+    for (block in timelineBlocks) {
+        blocksArr.put(
+            JSONObject().apply {
+                put("id", block.id)
+                put("kind", block.kind)
+                put("text", block.text)
+                put("timestamp", block.timestamp)
+                block.step?.let { s ->
+                    put(
+                        "step",
+                        JSONObject().apply {
+                            put("id", s.id)
+                            put("phase", s.phase)
+                            put("title", s.title)
+                            put("detail", s.detail)
+                            put("status", s.status)
+                            put("timestamp", s.timestamp)
+                        }
+                    )
+                }
+            }
+        )
+    }
     val followUpsJson = JSONArray(followUpOptions).toString()
     return ChatMessageEntity(
         id = id,
@@ -87,7 +126,8 @@ fun HudChatMessage.toEntity(): ChatMessageEntity {
         isError = isError,
         retryPrompt = retryPrompt,
         stepsJson = stepsArr.toString(),
-        followUpOptionsJson = followUpsJson
+        followUpOptionsJson = followUpsJson,
+        timelineBlocksJson = blocksArr.toString()
     )
 }
 
@@ -152,6 +192,36 @@ fun ChatMessageEntity.toHudChatMessage(): HudChatMessage {
         }
     } catch (_: Exception) {}
 
+    val blocksList = mutableListOf<TimelineBlock>()
+    try {
+        if (timelineBlocksJson.isNotBlank()) {
+            val arr = JSONArray(timelineBlocksJson)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val stepObj = obj.optJSONObject("step")
+                val parsedStep = if (stepObj != null) {
+                    AutonomousStep(
+                        id = stepObj.optString("id", java.util.UUID.randomUUID().toString()),
+                        phase = stepObj.optString("phase", AutonomousStep.PHASE_THINK),
+                        title = stepObj.optString("title", "Step"),
+                        detail = stepObj.optString("detail", ""),
+                        status = stepObj.optString("status", AutonomousStep.STATUS_DONE),
+                        timestamp = stepObj.optLong("timestamp", timestamp)
+                    )
+                } else null
+                blocksList.add(
+                    TimelineBlock(
+                        id = obj.optString("id", java.util.UUID.randomUUID().toString()),
+                        kind = obj.optString("kind", TimelineBlock.KIND_STEP),
+                        step = parsedStep,
+                        text = obj.optString("text", ""),
+                        timestamp = obj.optLong("timestamp", timestamp)
+                    )
+                )
+            }
+        }
+    } catch (_: Exception) {}
+
     val followUpList = mutableListOf<String>()
     try {
         if (followUpOptionsJson.isNotBlank()) {
@@ -178,6 +248,7 @@ fun ChatMessageEntity.toHudChatMessage(): HudChatMessage {
         retryPrompt = retryPrompt,
         steps = stepsList,
         followUpOptions = followUpList,
-        isStreaming = false
+        isStreaming = false,
+        timelineBlocks = blocksList
     )
 }

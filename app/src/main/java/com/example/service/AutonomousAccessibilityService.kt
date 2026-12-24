@@ -44,6 +44,9 @@ class AutonomousAccessibilityService : AccessibilityService() {
 
         fun isServiceRunning(): Boolean = instanceRef != null
 
+        private val _isConnected = MutableStateFlow(false)
+        val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
         private val _currentActivePackage = MutableStateFlow("Unknown")
         val currentActivePackage: StateFlow<String> = _currentActivePackage.asStateFlow()
 
@@ -54,18 +57,21 @@ class AutonomousAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         try {
-            val info = serviceInfo ?: AccessibilityServiceInfo()
-            info.eventTypes = AccessibilityEvent.TYPES_ALL_MASK
-            info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
-            info.notificationTimeout = 100
-            info.flags = info.flags or
-                    AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
-                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-            serviceInfo = info
+            serviceInfo?.let { info ->
+                info.eventTypes = AccessibilityEvent.TYPES_ALL_MASK
+                info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+                info.notificationTimeout = 100
+                info.flags = info.flags or
+                        AccessibilityServiceInfo.DEFAULT or
+                        AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                        AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                serviceInfo = info
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Error configuring serviceInfo: ${e.message}")
         }
         instanceRef = this
+        _isConnected.value = true
         Log.i(TAG, "Autonomous Accessibility Service connected successfully")
     }
 
@@ -81,11 +87,20 @@ class AutonomousAccessibilityService : AccessibilityService() {
         Log.w(TAG, "Autonomous Accessibility Service interrupted")
     }
 
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        if (instanceRef == this) {
+            instanceRef = null
+        }
+        _isConnected.value = false
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         if (instanceRef == this) {
             instanceRef = null
         }
+        _isConnected.value = false
     }
 
     fun getScreenNodes(): List<ScreenElementNode> {
@@ -177,6 +192,20 @@ class AutonomousAccessibilityService : AccessibilityService() {
         return rootInActiveWindow
     }
 
+    private fun extractCompositeLabel(node: AccessibilityNodeInfo): String {
+        val direct = node.text?.toString()?.trim().orEmpty()
+            .ifBlank { node.contentDescription?.toString()?.trim().orEmpty() }
+        if (direct.isNotBlank()) return direct
+        val parts = mutableListOf<String>()
+        for (i in 0 until minOf(node.childCount, 6)) {
+            val child = node.getChild(i) ?: continue
+            val cText = child.text?.toString()?.trim().orEmpty()
+                .ifBlank { child.contentDescription?.toString()?.trim().orEmpty() }
+            if (cText.isNotBlank()) parts.add(cText)
+        }
+        return parts.joinToString(" | ").take(160)
+    }
+
     fun getScreenSummary(): String {
         val rootNode = getApplicationRootNode() ?: return "Active Screen: Empty / Protected window"
         val nodes = mutableListOf<ScreenElementNode>()
@@ -184,36 +213,98 @@ class AutonomousAccessibilityService : AccessibilityService() {
 
         val activePkg = rootNode.packageName?.toString()?.takeIf { it.isNotBlank() }
             ?: _currentActivePackage.value
-        val editableFields = nodes.filter {
-            it.isEditable || it.className.contains("EditText", ignoreCase = true)
-        }.take(10)
+        val editableRaw = mutableListOf<Pair<AccessibilityNodeInfo, ScreenElementNode>>()
+        fun collectEditable(n: AccessibilityNodeInfo?, depth: Int = 0) {
+            if (n == null || depth > 28 || editableRaw.size >= 8) return
+            if (n.isEditable || n.className?.contains("EditText", ignoreCase = true) == true) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.width() > 0 && r.height() > 0) {
+                    val isHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && n.isShowingHintText
+                    val actualText = if (isHint) "" else (n.text?.toString() ?: "")
+                    editableRaw.add(
+                        n to ScreenElementNode(
+                            text = actualText,
+                            contentDescription = n.contentDescription?.toString()?.trim() ?: "",
+                            className = n.className?.toString() ?: "",
+                            viewId = n.viewIdResourceName ?: "",
+                            isClickable = n.isClickable,
+                            isEditable = true,
+                            isScrollable = n.isScrollable,
+                            bounds = r
+                        )
+                    )
+                }
+            }
+            for (i in 0 until n.childCount) {
+                collectEditable(n.getChild(i), depth + 1)
+            }
+        }
+        collectEditable(rootNode)
+
         val clickableButtons = nodes.filter {
             it.isClickable && (it.text.isNotBlank() || it.contentDescription.isNotBlank() || it.viewId.isNotBlank())
         }.distinctBy {
             (it.text.ifBlank { it.contentDescription }).lowercase() + "@${it.bounds.centerX() / 40},${it.bounds.centerY() / 40}"
-        }.take(35)
+        }.take(40)
+
+        // Include clickable ViewGroup containers whose labels live inside child TextViews (e.g. WhatsApp quoted "Replying to" header)
+        val compositeContainers = mutableListOf<Pair<String, Rect>>()
+        fun collectContainers(n: AccessibilityNodeInfo?, depth: Int = 0) {
+            if (n == null || depth > 24 || compositeContainers.size >= 18) return
+            if (n.isClickable && n.text.isNullOrBlank() && n.contentDescription.isNullOrBlank() && n.childCount > 0) {
+                val label = extractCompositeLabel(n)
+                if (label.isNotBlank()) {
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    if (r.width() > 0 && r.height() > 0) {
+                        compositeContainers.add(label to r)
+                    }
+                }
+            }
+            for (i in 0 until n.childCount) {
+                collectContainers(n.getChild(i), depth + 1)
+            }
+        }
+        collectContainers(rootNode)
+
         val textItems = nodes.filter {
             (it.text.isNotBlank() || it.contentDescription.isNotBlank()) && !it.isEditable && !it.isClickable
-        }.map { it.text.ifBlank { it.contentDescription }.take(120) }
-            .distinct()
-            .take(30)
+        }.map {
+            val raw = it.text.ifBlank { it.contentDescription }
+            val coords = if (raw.contains("reply", ignoreCase = true) || raw.length > 18) {
+                " @(${it.bounds.centerX()},${it.bounds.centerY()})"
+            } else ""
+            raw.take(160) + coords
+        }.distinct().take(40)
 
         val sb = StringBuilder()
         sb.append("Current App Package: $activePkg\n")
 
-        if (editableFields.isNotEmpty()) {
+        if (editableRaw.isNotEmpty()) {
             sb.append("Editable Input Fields:\n")
-            editableFields.forEach {
-                val label = it.text.ifBlank { it.contentDescription }.ifBlank { it.viewId.substringAfterLast("/") }.ifBlank { "text_input" }
-                sb.append("- Input \"$label\" @(${it.bounds.centerX()},${it.bounds.centerY()})\n")
+            editableRaw.forEach { (_, it) ->
+                val idHint = it.contentDescription.ifBlank { it.viewId.substringAfterLast("/") }.ifBlank { "text_input" }
+                if (it.text.isNotBlank()) {
+                    sb.append("- Input [$idHint] @(${it.bounds.centerX()},${it.bounds.centerY()}) ALREADY CONTAINS DRAFT: \"${it.text}\"\n")
+                } else {
+                    sb.append("- Input [$idHint] @(${it.bounds.centerX()},${it.bounds.centerY()}) (empty)\n")
+                }
             }
         }
 
         if (clickableButtons.isNotEmpty()) {
             sb.append("Clickable Elements:\n")
             clickableButtons.forEach {
-                val label = it.text.ifBlank { it.contentDescription }.ifBlank { it.viewId.substringAfterLast("/") }.take(90)
+                val label = it.text.ifBlank { it.contentDescription }.ifBlank { it.viewId.substringAfterLast("/") }.take(100)
                 sb.append("- [${label}] @(${it.bounds.centerX()},${it.bounds.centerY()})\n")
+            }
+        }
+
+        if (compositeContainers.isNotEmpty()) {
+            sb.append("Clickable Containers / Quoted Banners:\n")
+            compositeContainers.distinctBy { it.first }.forEach { (label, r) ->
+                sb.append("- [${label}] @(${r.centerX()},${r.centerY()})\n")
             }
         }
 
@@ -265,7 +356,12 @@ class AutonomousAccessibilityService : AccessibilityService() {
         return results
     }
 
-    fun typeTextIntoInput(targetHintOrId: String?, textToType: String, submitAfter: Boolean = false): Boolean {
+    fun typeTextIntoInput(
+        targetHintOrId: String?,
+        textToType: String,
+        submitAfter: Boolean = false,
+        append: Boolean = false
+    ): Boolean {
         // Ensure HUD overlay yields touch and focus so background app receives it
         AutonomousOverlayService.getInstance()?.setOverlayPassthrough(true)
 
@@ -290,15 +386,39 @@ class AutonomousAccessibilityService : AccessibilityService() {
             targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
 
+            val isShowingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && targetNode.isShowingHintText
+            val existingRaw = if (isShowingHint) "" else (targetNode.text?.toString() ?: "")
+            val finalText = if (append && existingRaw.isNotBlank() && textToType.isNotBlank()) {
+                val trimExisting = existingRaw.trimEnd()
+                val trimNew = textToType.trimStart()
+                val sep = when {
+                    existingRaw.endsWith("\n") || existingRaw.endsWith(" ") -> ""
+                    trimNew.firstOrNull()?.isDigit() == true && (trimNew.contains(".") || trimNew.contains(")")) -> "\n"
+                    trimNew.startsWith(",") || trimNew.startsWith(".") || trimNew.startsWith(";") -> ""
+                    else -> " "
+                }
+                if (trimExisting.endsWith(trimNew, ignoreCase = true)) existingRaw else "$trimExisting$sep$trimNew"
+            } else {
+                textToType
+            }
+
             val bundle = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
             }
             var result = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
             if (!result) {
                 // Clipboard paste fallback
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                clipboard?.setPrimaryClip(ClipData.newPlainText("AI_TYPE", textToType))
+                clipboard?.setPrimaryClip(ClipData.newPlainText("AI_TYPE", finalText))
                 result = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
+
+            if (result && finalText.isNotEmpty()) {
+                val selBundle = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, finalText.length)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, finalText.length)
+                }
+                targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selBundle)
             }
 
             if (submitAfter) {
@@ -317,7 +437,7 @@ class AutonomousAccessibilityService : AccessibilityService() {
 
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 AutonomousOverlayService.getInstance()?.setOverlayPassthrough(false)
-            }, 350)
+            }, 250)
 
             return result
         }

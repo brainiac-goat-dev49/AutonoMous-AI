@@ -7,10 +7,13 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
@@ -28,10 +31,11 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,6 +68,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -82,6 +87,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeMute
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -93,6 +99,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.foundation.Image
 import androidx.compose.material.icons.filled.AttachFile
@@ -117,10 +124,12 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -143,6 +152,7 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.AutonomousApp
 import com.example.data.AutonomousLog
 import com.example.data.HudChatMessage
+import com.example.data.TimelineBlock
 import com.example.device.AttachmentManager
 import com.example.device.MicSessionCoordinator
 import com.example.device.PendingAttachment
@@ -151,10 +161,12 @@ import com.example.ui.AttachmentPickerActivity
 import com.example.ui.components.AutonomousStepsTimeline
 import com.example.ui.components.ChatHistoryContent
 import com.example.ui.components.ChatHistorySidebar
+import com.example.ui.components.ChronologicalTimelineBlocks
 import com.example.ui.components.FormattedMessageText
 import com.example.ui.components.ListeningWaveformBars
 import com.example.ui.components.OverlayMediaPickerSheet
 import com.example.ui.components.VoiceSynthesizerDots
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import com.example.ui.theme.CyanPrimary
@@ -185,7 +197,9 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
 
     companion object {
         const val ACTION_SHOW_OVERLAY = "com.example.action.SHOW_OVERLAY"
+        const val ACTION_SHOW_BUBBLE = "com.example.action.SHOW_BUBBLE"
         const val ACTION_HIDE_OVERLAY = "com.example.action.HIDE_OVERLAY"
+        const val ACTION_HIDE_COMPLETELY = "com.example.action.HIDE_COMPLETELY"
         const val EXTRA_OPENED_BY_WAKE_WORD = "extra_opened_by_wake_word"
         const val EXTRA_INITIAL_COMMAND = "extra_initial_command"
 
@@ -207,9 +221,23 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
             context.startService(intent)
         }
 
+        fun showBubble(context: Context) {
+            val intent = Intent(context, AutonomousOverlayService::class.java).apply {
+                action = ACTION_SHOW_BUBBLE
+            }
+            context.startService(intent)
+        }
+
         fun hideOverlay(context: Context) {
             val intent = Intent(context, AutonomousOverlayService::class.java).apply {
                 action = ACTION_HIDE_OVERLAY
+            }
+            context.startService(intent)
+        }
+
+        fun hideCompletely(context: Context) {
+            val intent = Intent(context, AutonomousOverlayService::class.java).apply {
+                action = ACTION_HIDE_COMPLETELY
             }
             context.startService(intent)
         }
@@ -219,9 +247,13 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
     private var overlayView: ComposeView? = null
     private var isOverlayAttached = false
     private var windowLayoutParams: WindowManager.LayoutParams? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val openedByWakeWordFlow = MutableStateFlow(false)
     private val wakeTriggerFlow = MutableStateFlow(0L)
     private val initialCommandFlow = MutableStateFlow<String?>(null)
+    private val bubbleDockedLeftFlow = MutableStateFlow(true)
+    private var dragAccumulatedX = 0
+    private var dragAccumulatedY = 280
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val store = ViewModelStore()
@@ -231,9 +263,18 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
     override val viewModelStore: ViewModelStore get() = store
     override val savedStateRegistry: SavedStateRegistry get() = savedStateRegistryController.savedStateRegistry
 
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
+        bubbleDockedLeftFlow.value = AutonomousApp.preferencesManager.bubbleDockedLeft
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
@@ -242,34 +283,38 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
     }
 
     fun setOverlayFocusable(focusable: Boolean) {
-        val view = overlayView ?: return
-        val wm = windowManager ?: return
-        val params = windowLayoutParams ?: return
-        val currentFocusable = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
-        if (currentFocusable == focusable) return
-        if (focusable) {
-            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-        } else {
-            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-        }
-        try {
-            wm.updateViewLayout(view, params)
-        } catch (e: Exception) {
-            Log.w("AutonomousOverlay", "Error updating overlay focus: ${e.message}")
+        runOnMain {
+            val view = overlayView ?: return@runOnMain
+            val wm = windowManager ?: return@runOnMain
+            val params = windowLayoutParams ?: return@runOnMain
+            if (OverlayHudStateCoordinator.displayMode.value == OverlayDisplayMode.COLLAPSED_BUBBLE && focusable) {
+                return@runOnMain
+            }
+            val currentFocusable = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
+            if (currentFocusable == focusable) return@runOnMain
+            if (focusable) {
+                params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            } else {
+                params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            }
+            try {
+                wm.updateViewLayout(view, params)
+            } catch (e: Exception) {
+                Log.w("AutonomousOverlay", "Error updating overlay focus: ${e.message}")
+            }
         }
     }
 
-    fun setOverlayPassthrough(passthrough: Boolean) {
+    private fun setOverlayPassthroughInternal(passthrough: Boolean) {
         val view = overlayView ?: return
         val wm = windowManager ?: return
         val params = windowLayoutParams ?: return
         if (passthrough) {
             params.flags = params.flags or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         } else {
             params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-            // Remain NOT_FOCUSABLE by default so background apps retain touch/focus
             params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         }
         try {
@@ -279,23 +324,191 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
         }
     }
 
+    fun setOverlayPassthrough(passthrough: Boolean) {
+        runOnMain {
+            setOverlayPassthroughInternal(passthrough)
+        }
+    }
+
+    fun setPerceptionHidden(hidden: Boolean) {
+        OverlayHudStateCoordinator.setTemporarilyHiddenForPerception(hidden)
+        runOnMain {
+            val view = overlayView ?: return@runOnMain
+            if (hidden) {
+                view.alpha = 0f
+                view.visibility = View.INVISIBLE
+                setOverlayPassthroughInternal(true)
+            } else {
+                view.visibility = View.VISIBLE
+                view.alpha = 1f
+                setOverlayPassthroughInternal(false)
+            }
+        }
+    }
+
+    fun setOverlayAlpha(alpha: Float) {
+        runOnMain {
+            overlayView?.alpha = alpha.coerceIn(0f, 1f)
+        }
+    }
+
+    fun collapseToBubble() {
+        runOnMain {
+            OverlayHudStateCoordinator.setDisplayMode(OverlayDisplayMode.COLLAPSED_BUBBLE, this)
+            applyWindowMode(OverlayDisplayMode.COLLAPSED_BUBBLE)
+        }
+    }
+
+    fun expandFromBubble() {
+        runOnMain {
+            openedByWakeWordFlow.value = false
+            OverlayHudStateCoordinator.setDisplayMode(OverlayDisplayMode.EXPANDED_HUD, this)
+            applyWindowMode(OverlayDisplayMode.EXPANDED_HUD)
+        }
+    }
+
+    fun startBubbleDrag() {
+        runOnMain {
+            val view = overlayView ?: return@runOnMain
+            val wm = windowManager ?: return@runOnMain
+            val params = windowLayoutParams ?: return@runOnMain
+            if (OverlayHudStateCoordinator.displayMode.value != OverlayDisplayMode.COLLAPSED_BUBBLE) return@runOnMain
+
+            val density = resources.displayMetrics.density
+            val screenW = resources.displayMetrics.widthPixels
+            val viewW = view.width.takeIf { it > 0 } ?: (60f * density).toInt()
+            val dockedLeft = AutonomousApp.preferencesManager.bubbleDockedLeft
+            dragAccumulatedX = if (dockedLeft) {
+                params.x
+            } else {
+                (screenW - viewW - params.x).coerceAtLeast(0)
+            }
+            dragAccumulatedY = params.y
+            params.gravity = Gravity.TOP or Gravity.START
+            params.x = dragAccumulatedX
+            params.y = dragAccumulatedY
+            runCatching { wm.updateViewLayout(view, params) }
+        }
+    }
+
+    fun dragBubbleBy(dx: Float, dy: Float) {
+        runOnMain {
+            val view = overlayView ?: return@runOnMain
+            val wm = windowManager ?: return@runOnMain
+            val params = windowLayoutParams ?: return@runOnMain
+            if (OverlayHudStateCoordinator.displayMode.value != OverlayDisplayMode.COLLAPSED_BUBBLE) return@runOnMain
+
+            val density = resources.displayMetrics.density
+            val screenW = resources.displayMetrics.widthPixels
+            val screenH = resources.displayMetrics.heightPixels
+            val viewW = view.width.takeIf { it > 0 } ?: (60f * density).toInt()
+            val minY = (32f * density).toInt()
+            val maxY = (screenH - (96f * density).toInt()).coerceAtLeast(minY)
+
+            dragAccumulatedX = (dragAccumulatedX + dx.roundToInt()).coerceIn(0, (screenW - viewW).coerceAtLeast(0))
+            dragAccumulatedY = (dragAccumulatedY + dy.roundToInt()).coerceIn(minY, maxY)
+            params.gravity = Gravity.TOP or Gravity.START
+            params.x = dragAccumulatedX
+            params.y = dragAccumulatedY
+            runCatching { wm.updateViewLayout(view, params) }
+        }
+    }
+
+    fun endBubbleDrag() {
+        runOnMain {
+            val view = overlayView ?: return@runOnMain
+            val density = resources.displayMetrics.density
+            val screenW = resources.displayMetrics.widthPixels
+            val viewW = view.width.takeIf { it > 0 } ?: (60f * density).toInt()
+            val bubbleSizePx = (56f * density).toInt()
+            val wasDockedLeft = AutonomousApp.preferencesManager.bubbleDockedLeft
+            val bubbleCenterX = if (wasDockedLeft) {
+                dragAccumulatedX + bubbleSizePx / 2
+            } else {
+                dragAccumulatedX + (viewW - bubbleSizePx / 2)
+            }
+            val dockLeft = bubbleCenterX < screenW / 2
+            AutonomousApp.preferencesManager.bubbleDockedLeft = dockLeft
+            AutonomousApp.preferencesManager.bubbleYOffsetPx = dragAccumulatedY
+            bubbleDockedLeftFlow.value = dockLeft
+            applyWindowMode(OverlayDisplayMode.COLLAPSED_BUBBLE)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun lockWindowFlags(): Int =
+        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+
+    private fun applyWindowMode(mode: OverlayDisplayMode) {
+        val view = overlayView ?: return
+        val wm = windowManager ?: return
+        val params = windowLayoutParams ?: return
+        val lockFlags = lockWindowFlags()
+
+        if (mode == OverlayDisplayMode.COLLAPSED_BUBBLE) {
+            val density = resources.displayMetrics.density
+            val dockedLeft = AutonomousApp.preferencesManager.bubbleDockedLeft
+            bubbleDockedLeftFlow.value = dockedLeft
+            val edgeMarginPx = (10f * density).toInt()
+            val minY = (36f * density).toInt()
+            val maxY = (resources.displayMetrics.heightPixels - (110f * density).toInt()).coerceAtLeast(minY)
+            val savedY = AutonomousApp.preferencesManager.bubbleYOffsetPx.coerceIn(minY, maxY)
+
+            params.width = WindowManager.LayoutParams.WRAP_CONTENT
+            params.height = WindowManager.LayoutParams.WRAP_CONTENT
+            params.gravity = Gravity.TOP or (if (dockedLeft) Gravity.START else Gravity.END)
+            params.x = edgeMarginPx
+            params.y = savedY
+            params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                lockFlags
+        } else {
+            params.width = WindowManager.LayoutParams.MATCH_PARENT
+            params.height = WindowManager.LayoutParams.MATCH_PARENT
+            params.gravity = Gravity.CENTER
+            params.x = 0
+            params.y = 0
+            params.flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
+                lockFlags
+        }
+
+        if (isOverlayAttached) {
+            runCatching { wm.updateViewLayout(view, params) }
+                .onFailure { Log.w("AutonomousOverlay", "updateViewLayout failed: ${it.message}") }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_HIDE_OVERLAY -> hideOverlay()
+            ACTION_HIDE_OVERLAY, ACTION_HIDE_COMPLETELY -> hideOverlay()
+            ACTION_SHOW_BUBBLE -> showOverlay(
+                targetMode = OverlayDisplayMode.COLLAPSED_BUBBLE,
+                openedByWakeWord = false,
+                initialCommand = null
+            )
             else -> {
                 val openedByWake = intent?.getBooleanExtra(EXTRA_OPENED_BY_WAKE_WORD, false) ?: false
                 val initialCmd = intent?.getStringExtra(EXTRA_INITIAL_COMMAND)?.takeIf { it.isNotBlank() }
-                showOverlay(openedByWakeWord = openedByWake, initialCommand = initialCmd)
+                showOverlay(
+                    targetMode = OverlayDisplayMode.EXPANDED_HUD,
+                    openedByWakeWord = openedByWake,
+                    initialCommand = initialCmd
+                )
             }
         }
         return START_NOT_STICKY
     }
 
     private fun showOverlay(
+        targetMode: OverlayDisplayMode = OverlayDisplayMode.EXPANDED_HUD,
         openedByWakeWord: Boolean = false,
         initialCommand: String? = null
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            OverlayHudStateCoordinator.setDisplayMode(OverlayDisplayMode.HIDDEN, this)
             stopSelf()
             return
         }
@@ -308,7 +521,12 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
             wakeTriggerFlow.value = System.currentTimeMillis()
         }
 
-        if (isOverlayAttached) return
+        OverlayHudStateCoordinator.setDisplayMode(targetMode, this)
+
+        if (isOverlayAttached) {
+            applyWindowMode(targetMode)
+            return
+        }
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -317,25 +535,20 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        // Temporarily hides overlay during screenshot capture so the HUD isn't in the photo
-        @Suppress("DEPRECATION")
-        val lockFlags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-
-        // Full Screen Transparent Overlay - starts NOT_FOCUSABLE so background apps retain input/focus!
+        val lockFlags = lockWindowFlags()
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             layoutType,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
-                    lockFlags,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS or
+                lockFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
-                    WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
         }
 
         windowLayoutParams = params
@@ -347,42 +560,63 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
 
             setContent {
                 MyApplicationTheme {
+                    val displayMode by OverlayHudStateCoordinator.displayMode.collectAsState()
+                    val dismissedMiniCardId by OverlayHudStateCoordinator.dismissedMiniCardMessageId.collectAsState()
+                    val dockedLeft by bubbleDockedLeftFlow.collectAsState()
                     val openedByWake by openedByWakeWordFlow.collectAsState()
                     val wakeTriggerId by wakeTriggerFlow.collectAsState()
                     val pendingInitialCmd by initialCommandFlow.collectAsState()
-                    AutonomousEllaOverlayContent(
-                        openedByWakeWord = openedByWake,
-                        wakeTriggerId = wakeTriggerId,
-                        initialCommand = pendingInitialCmd,
-                        onInitialCommandConsumed = { initialCommandFlow.value = null },
-                        onDismiss = { hideOverlay() },
-                        onExecuteCommand = { cmd, attachment ->
-                            CoroutineScope(Dispatchers.IO).launch {
-                                val effectivePrompt = buildString {
-                                    if (cmd.isNotBlank()) {
-                                        append(cmd)
-                                    } else if (attachment != null) {
-                                        append("Analyze the attached file: ${attachment.displayName}")
+
+                    if (displayMode == OverlayDisplayMode.COLLAPSED_BUBBLE) {
+                        AutonomousBubbleAndSideCard(
+                            dockedLeft = dockedLeft,
+                            dismissedMiniCardId = dismissedMiniCardId,
+                            onExpandHud = { expandFromBubble() },
+                            onDismissMiniCard = { msgId ->
+                                OverlayHudStateCoordinator.dismissMiniCardFor(msgId)
+                            },
+                            onDragStart = { startBubbleDrag() },
+                            onDragDelta = { dx, dy -> dragBubbleBy(dx, dy) },
+                            onDragEnd = { endBubbleDrag() }
+                        )
+                    } else if (displayMode == OverlayDisplayMode.EXPANDED_HUD) {
+                        AutonomousEllaOverlayContent(
+                            openedByWakeWord = openedByWake,
+                            wakeTriggerId = wakeTriggerId,
+                            initialCommand = pendingInitialCmd,
+                            onInitialCommandConsumed = { initialCommandFlow.value = null },
+                            onCollapseToBubble = { collapseToBubble() },
+                            onDismiss = { hideOverlay() },
+                            onExecuteCommand = { cmd, attachment ->
+                                CoroutineScope(Dispatchers.IO).launch {
+                                    val effectivePrompt = buildString {
+                                        if (cmd.isNotBlank()) {
+                                            append(cmd)
+                                        } else if (attachment != null) {
+                                            append("Analyze the attached file: ${attachment.displayName}")
+                                        }
+                                        if (attachment?.textContent != null && attachment.textContent.isNotBlank()) {
+                                            append("\n\n--- Attached File: ${attachment.displayName} ---\n")
+                                            append(attachment.textContent.take(16000))
+                                        }
                                     }
-                                    if (attachment?.textContent != null && attachment.textContent.isNotBlank()) {
-                                        append("\n\n--- Attached File: ${attachment.displayName} ---\n")
-                                        append(attachment.textContent.take(16000))
-                                    }
+                                    AutonomousApp.coreEngine.executeDirective(
+                                        prompt = effectivePrompt,
+                                        source = AutonomousLog.SOURCE_HUD,
+                                        speakOutput = true,
+                                        bitmap = attachment?.bitmap,
+                                        attachmentBytes = if (attachment?.bitmap == null && attachment?.textContent == null) attachment?.rawBytes else null,
+                                        attachmentMimeType = if (attachment?.bitmap == null && attachment?.textContent == null) attachment?.mimeType else null
+                                    )
                                 }
-                                AutonomousApp.coreEngine.executeDirective(
-                                    prompt = effectivePrompt,
-                                    source = AutonomousLog.SOURCE_HUD,
-                                    speakOutput = true,
-                                    bitmap = attachment?.bitmap,
-                                    attachmentBytes = if (attachment?.bitmap == null && attachment?.textContent == null) attachment?.rawBytes else null,
-                                    attachmentMimeType = if (attachment?.bitmap == null && attachment?.textContent == null) attachment?.mimeType else null
-                                )
                             }
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
+
+        applyWindowMode(targetMode)
 
         try {
             windowManager?.addView(overlayView, params)
@@ -392,11 +626,8 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
         }
     }
 
-    fun setOverlayAlpha(alpha: Float) {
-        overlayView?.alpha = alpha.coerceIn(0f, 1f)
-    }
-
     private fun hideOverlay() {
+        OverlayHudStateCoordinator.setDisplayMode(OverlayDisplayMode.HIDDEN, this)
         if (isOverlayAttached && overlayView != null) {
             try {
                 windowManager?.removeView(overlayView)
@@ -417,7 +648,188 @@ class AutonomousOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner,
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
-        hideOverlay()
+        OverlayHudStateCoordinator.setDisplayMode(OverlayDisplayMode.HIDDEN, this)
+        if (isOverlayAttached && overlayView != null) {
+            try {
+                windowManager?.removeView(overlayView)
+            } catch (_: Exception) {}
+            isOverlayAttached = false
+            overlayView = null
+        }
+    }
+}
+
+@Composable
+fun AutonomousBubbleAndSideCard(
+    dockedLeft: Boolean,
+    dismissedMiniCardId: String?,
+    onExpandHud: () -> Unit,
+    onDismissMiniCard: (String) -> Unit,
+    onDragStart: () -> Unit,
+    onDragDelta: (Float, Float) -> Unit,
+    onDragEnd: () -> Unit
+) {
+    val isExecuting by AutonomousApp.coreEngine.isExecuting.collectAsState()
+    val statusMessage by AutonomousApp.coreEngine.currentStatusMessage.collectAsState()
+    val chatMessages by AutonomousApp.coreEngine.chatMessages.collectAsState()
+
+    val latestAssistant = remember(chatMessages) {
+        chatMessages.lastOrNull { !it.isUser && (it.text.isNotBlank() || it.timelineBlocks.isNotEmpty() || it.isStreaming) }
+    }
+    val showMiniCard = latestAssistant != null && latestAssistant.id != dismissedMiniCardId
+
+    val infiniteTransition = rememberInfiniteTransition(label = "bubble_pulse")
+    val pulseScale by infiniteTransition.animateFloat(
+        initialValue = 0.96f,
+        targetValue = 1.07f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "bubble_scale"
+    )
+
+    val gradientBrush = remember {
+        Brush.linearGradient(listOf(EllaGradient1, EllaGradient2, EllaGradient3, EllaGradient4))
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        val bubbleComposable: @Composable () -> Unit = {
+            Surface(
+                onClick = onExpandHud,
+                shape = CircleShape,
+                color = DarkBackground.copy(alpha = 0.95f),
+                shadowElevation = 10.dp,
+                border = BorderStroke(2.dp, gradientBrush),
+                modifier = Modifier
+                    .size(56.dp)
+                    .scale(if (isExecuting) pulseScale else 1f)
+                    .pointerInput(Unit) {
+                        detectDragGestures(
+                            onDragStart = { onDragStart() },
+                            onDragEnd = { onDragEnd() },
+                            onDragCancel = { onDragEnd() },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                onDragDelta(dragAmount.x, dragAmount.y)
+                            }
+                        )
+                    }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (isExecuting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(44.dp),
+                            strokeWidth = 2.5.dp,
+                            color = CyanPrimary
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = "Open AI HUD",
+                        tint = if (isExecuting) CyanPrimary else Color.White,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
+
+        val miniCardComposable: @Composable () -> Unit = {
+            if (showMiniCard && latestAssistant != null) {
+                val previewText = remember(latestAssistant, statusMessage, isExecuting) {
+                    val lastBlockText = latestAssistant.timelineBlocks.lastOrNull {
+                        (it.kind == TimelineBlock.KIND_SUMMARY || it.kind == TimelineBlock.KIND_TEXT) && it.text.isNotBlank()
+                    }?.text
+                    val raw = lastBlockText ?: latestAssistant.text
+                    when {
+                        raw.isNotBlank() -> raw.trim()
+                        isExecuting && statusMessage.isNotBlank() -> statusMessage
+                        else -> "Working through steps..."
+                    }
+                }
+                val isErr = latestAssistant.isError
+
+                Surface(
+                    onClick = onExpandHud,
+                    shape = RoundedCornerShape(18.dp),
+                    color = if (isErr) Color(0xFFFFF1F2) else Color.White.copy(alpha = 0.96f),
+                    border = BorderStroke(
+                        1.2.dp,
+                        if (isErr) RoseDanger.copy(alpha = 0.7f) else EllaGradient1.copy(alpha = 0.45f)
+                    ),
+                    shadowElevation = 10.dp,
+                    modifier = Modifier.widthIn(min = 168.dp, max = 236.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(start = 12.dp, top = 6.dp, end = 4.dp, bottom = 10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isErr) RoseDanger else if (isExecuting) EmeraldSuccess else EllaGradient1)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isErr) "Request Failed" else if (isExecuting) "Working..." else "Autonomous AI",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = if (isErr) RoseDanger else Color(0xFF4338CA)
+                                )
+                            }
+
+                            IconButton(
+                                onClick = { onDismissMiniCard(latestAssistant.id) },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Hide reply card",
+                                    tint = Color(0xFF64748B),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = previewText,
+                            maxLines = 5,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp
+                            ),
+                            color = if (isErr) Color(0xFF881337) else Color(0xFF1E293B),
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (dockedLeft) {
+            bubbleComposable()
+            miniCardComposable()
+        } else {
+            miniCardComposable()
+            bubbleComposable()
+        }
     }
 }
 
@@ -428,6 +840,7 @@ fun AutonomousEllaOverlayContent(
     wakeTriggerId: Long = 0L,
     initialCommand: String? = null,
     onInitialCommandConsumed: () -> Unit = {},
+    onCollapseToBubble: () -> Unit = {},
     onDismiss: () -> Unit,
     onExecuteCommand: (String, PendingAttachment?) -> Unit
 ) {
@@ -460,10 +873,16 @@ fun AutonomousEllaOverlayContent(
     val keyboardController = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
 
-    // Auto-scroll to latest message
-    LaunchedEffect(chatMessages.size) {
-        if (chatMessages.isNotEmpty()) {
-            listState.animateScrollToItem(chatMessages.size - 1)
+    // Auto-scroll reliably to the VERY END of the latest message (using terminal anchor item)
+    val lastMsg = chatMessages.lastOrNull()
+    val lastBlockCount = lastMsg?.timelineBlocks?.size ?: 0
+    val lastStepCount = lastMsg?.steps?.size ?: 0
+    val lastTextLen = lastMsg?.text?.length ?: 0
+    val bottomAnchorIndex = chatMessages.size + (if (isExecuting) 1 else 0)
+
+    LaunchedEffect(chatMessages.size, lastBlockCount, lastStepCount, lastTextLen, isExecuting) {
+        if (chatMessages.isNotEmpty() || isExecuting) {
+            listState.scrollToItem(bottomAnchorIndex)
         }
     }
 
@@ -759,21 +1178,44 @@ fun AutonomousEllaOverlayContent(
                             }
                         }
 
-                        // Close Button
-                        IconButton(
-                            onClick = onDismiss,
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(DarkSurfaceVariant.copy(alpha = 0.8f))
-                                .border(1.dp, DarkBorder, CircleShape)
+                        // Right controls: Hide completely & Collapse to Floating Bubble
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Close Overlay",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(DarkSurfaceVariant.copy(alpha = 0.8f))
+                                    .border(1.dp, DarkBorder, CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.VisibilityOff,
+                                    contentDescription = "Hide Bubble and HUD",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+
+                            IconButton(
+                                onClick = onCollapseToBubble,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(DarkSurfaceVariant.copy(alpha = 0.8f))
+                                    .border(1.dp, DarkBorder, CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Collapse to Floating Bubble",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
 
@@ -830,7 +1272,7 @@ fun AutonomousEllaOverlayContent(
                         }
 
                         if (isExecuting) {
-                            item {
+                            item(key = "tablet_executing_status") {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
@@ -847,13 +1289,24 @@ fun AutonomousEllaOverlayContent(
                                         color = EllaGradient1
                                     )
                                     Spacer(modifier = Modifier.width(10.dp))
-                                    Text(
-                                        text = statusMessage.ifBlank { "Analyzing screen & executing autonomous actions..." },
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                                        color = TextPrimary
-                                    )
+                                    Column {
+                                        Text(
+                                            text = statusMessage.ifBlank { "Analyzing screen & executing autonomous actions..." },
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                            color = TextPrimary
+                                        )
+                                        Text(
+                                            text = "Stay idle with your device while automation runs",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = CyanPrimary
+                                        )
+                                    }
                                 }
                             }
+                        }
+
+                        item(key = "hud_bottom_anchor") {
+                            Spacer(modifier = Modifier.height(6.dp))
                         }
                     }
 
@@ -960,21 +1413,44 @@ fun AutonomousEllaOverlayContent(
                         }
                     }
 
-                    // Close Button
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(DarkSurfaceVariant.copy(alpha = 0.8f))
-                            .border(1.dp, DarkBorder, CircleShape)
+                    // Right controls: Hide completely & Collapse to Floating Bubble
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close Overlay",
-                            tint = TextSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(DarkSurfaceVariant.copy(alpha = 0.8f))
+                                .border(1.dp, DarkBorder, CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VisibilityOff,
+                                contentDescription = "Hide Bubble and HUD",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = onCollapseToBubble,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(DarkSurfaceVariant.copy(alpha = 0.8f))
+                                .border(1.dp, DarkBorder, CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Collapse to Floating Bubble",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
 
@@ -1031,7 +1507,7 @@ fun AutonomousEllaOverlayContent(
                     }
 
                     if (isExecuting) {
-                        item {
+                        item(key = "phone_executing_status") {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1053,16 +1529,24 @@ fun AutonomousEllaOverlayContent(
                                         color = EllaGradient1
                                     )
                                     Spacer(modifier = Modifier.width(10.dp))
-                                    Text(
-                                        text = statusMessage.ifBlank { "Analyzing screen & executing autonomous actions..." },
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                                        color = TextPrimary,
-                                        maxLines = 2
-                                    )
+                                    Column {
+                                        Text(
+                                            text = statusMessage.ifBlank { "Analyzing screen & executing autonomous actions..." },
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                            color = TextPrimary,
+                                            maxLines = 2
+                                        )
+                                        Text(
+                                            text = "Stay idle with your device while automation runs",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = CyanPrimary
+                                        )
+                                    }
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Box(
                                     modifier = Modifier
+                                        .minimumInteractiveComponentSize()
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(RoseDanger.copy(alpha = 0.18f))
                                         .border(1.dp, RoseDanger.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
@@ -1080,6 +1564,10 @@ fun AutonomousEllaOverlayContent(
                                 }
                             }
                         }
+                    }
+
+                    item(key = "hud_bottom_anchor") {
+                        Spacer(modifier = Modifier.height(6.dp))
                     }
                 }
 
@@ -1567,33 +2055,42 @@ fun EllaAssistantMessageCard(
                 }
             }
 
-            // Live multi-step autonomous accordions (Observe -> Think -> Act -> Wait -> Ask)
-            if (message.steps.isNotEmpty()) {
-                AutonomousStepsTimeline(
-                    steps = message.steps,
-                    isLightSurface = true
-                )
-                if (message.text.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                }
-            }
-
-            // Main AI Response Text (Markdown + LaTeX rendered cleanly)
-            if (message.text.isNotBlank()) {
-                FormattedMessageText(
-                    text = message.text,
+            // Chronological interleaved timeline (accordions <-> AI commentary <-> Final Summary)
+            if (message.timelineBlocks.isNotEmpty()) {
+                ChronologicalTimelineBlocks(
+                    blocks = message.timelineBlocks,
                     textColor = if (isErr) Color(0xFF881337) else Color(0xFF1E293B),
                     accentColor = if (isErr) RoseDanger else EllaGradient1,
-                    isLightSurface = true,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp
+                    isLightSurface = true
                 )
-            } else if (message.isStreaming) {
-                Text(
-                    text = "Working through steps...",
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                    color = Color(0xFF64748B)
-                )
+            } else {
+                // Legacy fallback: steps timeline followed by response text
+                if (message.steps.isNotEmpty()) {
+                    AutonomousStepsTimeline(
+                        steps = message.steps,
+                        isLightSurface = true
+                    )
+                    if (message.text.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+                }
+
+                if (message.text.isNotBlank()) {
+                    FormattedMessageText(
+                        text = message.text,
+                        textColor = if (isErr) Color(0xFF881337) else Color(0xFF1E293B),
+                        accentColor = if (isErr) RoseDanger else EllaGradient1,
+                        isLightSurface = true,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp
+                    )
+                } else if (message.isStreaming) {
+                    Text(
+                        text = "Working through steps...",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                        color = Color(0xFF64748B)
+                    )
+                }
             }
 
             if (isErr) {
